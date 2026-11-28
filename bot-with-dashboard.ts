@@ -6,9 +6,10 @@
  * - Aplicação de filtros completos no Smart Money (Profit Factor & Consistency)
  * - Validação rigorosa de canTrade() na receção de sinais
  */
-
 import 'dotenv/config';
 import { ethers } from 'ethers';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { dashboardEmitter, startDashboard } from './src/dashboard/index.js';
 import type { BotConfig, BotState, DipArbSignal, LogLevel, SmartMoneySignal } from './src/dashboard/types.js';
 import {
@@ -803,7 +804,187 @@ function strategyOf(trade: SmartMoneyTrade): 'smartMoney' | 'direct' {
   return a.startsWith('TrendFollowing-') || a.startsWith('ProbEdge-') ? 'direct' : 'smartMoney';
 }
 
+type PositionStrategy = 'SMART_MONEY' | 'DIRECT_TRADING' | 'MARKET_MAKING';
+
+const TRADE_LOG_PATH = process.env.TRADE_EXECUTION_LOG_PATH || './data/trade-executions.jsonl';
+
+async function persistTradeExecution(record: Record<string, unknown>) {
+  try {
+    await fs.mkdir(path.dirname(TRADE_LOG_PATH), { recursive: true });
+    await fs.appendFile(
+      TRADE_LOG_PATH,
+      `${JSON.stringify({ ts: new Date().toISOString(), ...record })}\n`,
+      'utf8'
+    );
+  } catch (err: any) {
+    console.warn(`[TradeLog] Falha ao gravar execução em ficheiro: ${err?.message ?? err}`);
+  }
+}
+
+function resolveTradeStrategy(trade: SmartMoneyTrade, isPassiveMm: boolean, marketSlug?: string): PositionStrategy {
+  const raw = String((trade as any).strategy ?? '').toUpperCase();
+  if (raw === 'MARKET_MAKING' || isPassiveMm) return 'MARKET_MAKING';
+  if (raw === 'DIRECT_TRADING' || isCryptoPosition(undefined, marketSlug, undefined)) return 'DIRECT_TRADING';
+  if (raw === 'SMART_MONEY') return 'SMART_MONEY';
+  return 'SMART_MONEY';
+}
+
 function processTradeExecution(sdk: PolymarketSDK, trade: SmartMoneyTrade, result: OrderResult) {
+  const isDryRun = CONFIG.dryRun ?? false;
+  const modeTag = isDryRun ? '🧪 [DRY_RUN]' : '🔴 [LIVE]';
+
+  // 1. Validar primeiro se a ordem falhou na exchange / simulação
+  if (!result.success) {
+    log('WARN', `❌ ${modeTag} Falha na ordem: ${result.errorMsg}`);
+    updateDashboard();
+    return;
+  }
+
+  const marketSlug = trade.marketSlug || (trade as any).market;
+  const outcomeSuffix = trade.outcome ? `-${trade.outcome}` : '';
+  const posKey = `${marketSlug}${outcomeSuffix}`;
+
+  const isPassiveMm = Boolean(trade.traderAddress?.startsWith('PassiveMM-'));
+  const positionStrategy = resolveTradeStrategy(trade, isPassiveMm, marketSlug);
+
+  let execPrice = trade.price;
+  if (isDryRun && trade.side === 'BUY' && !isPassiveMm) {
+    const cachedPrice = liveMarketPrices.get(posKey);
+    if (cachedPrice && cachedPrice > 0) {
+      if (cachedPrice !== trade.price) {
+        log('INFO', `🔍 [PRICE_CHECK] ${posKey} | Preço Trader: $${trade.price.toFixed(3)} ➔ Preço Atual (Cache): $${cachedPrice.toFixed(3)} (Dif: ${(cachedPrice - trade.price).toFixed(3)})`);
+      }
+      execPrice = cachedPrice;
+    }
+  }
+
+  const execShares = trade.size; // As shares vindas do trade
+  const tradeCost = execShares * execPrice; // O custo real em USDC
+
+  // 2. Validar saldo em Dry Run ANTES de registar no dashboard
+  if (isDryRun && trade.side === 'BUY') {
+    const currentAvailableCash = financialState.availableCash ?? 1000;
+
+    if (currentAvailableCash < tradeCost) {
+      log('RISK', `[SIMULATION] ❌ Compra bloqueada: Caixa insuficiente ($${currentAvailableCash.toFixed(2)}). Requerido: $${tradeCost.toFixed(2)}`);
+      updateDashboard();
+      return; // Sai aqui e NÃO entra para o dashboard!
+    }
+  }
+
+  // 3. AGORA SIM: O trade é 100% válido, podemos registar no feed do Dashboard
+  const signal: SmartMoneySignal = {
+    id: `sm-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
+    timestamp: new Date().toISOString(),
+    wallet: trade.traderAddress,
+    market: trade.marketSlug || 'Unknown',
+    side: trade.side as 'BUY' | 'SELL',
+    size: trade.size,
+    price: trade.price,
+  };
+
+  state.smartMoneySignals.unshift(signal);
+  if (state.smartMoneySignals.length > 50) {
+    state.smartMoneySignals = state.smartMoneySignals.slice(0, 50);
+  }
+
+  const strat = strategyOf(trade);
+  if (strat === 'smartMoney') state.smartMoneyTrades++;
+
+  let realizedPnl: number | undefined;
+
+  // 3. Gestão de Posições e Balanços
+  if (isDryRun) {
+    // 🧪 MODO SIMULAÇÃO (Dry Run): Atualiza o mapa local e os saldos de caixa
+    if (trade.side === 'BUY') {
+      const currentAvailableCash = financialState.availableCash ?? 1000;
+
+      // Atualizar balanços
+      financialState.availableCash = currentAvailableCash - tradeCost;
+      financialState.committedCapital = (financialState.committedCapital || 0) + tradeCost;
+
+      // Registar em realPositions (ou simulatedPositions, conforme preferires manter)
+      const existing = realPositions.get(posKey);
+      if (existing) {
+        const totalSize = existing.size + execShares;
+        const avgPrice = ((existing.avgEntryPrice * existing.size) + (execPrice * execShares)) / totalSize;
+        realPositions.set(posKey, {
+          ...existing,
+          size: totalSize,
+          avgEntryPrice: avgPrice,
+          timestamp: Date.now(),
+          strategy: existing.strategy || positionStrategy,
+        });
+      } else {
+        realPositions.set(posKey, {
+          marketSlug: marketSlug,
+          outcome: trade.outcome,
+          side: trade.side as 'BUY' | 'SELL',
+          size: execShares,
+          avgEntryPrice: execPrice,
+          timestamp: Date.now(),
+          traderAddress: trade.traderAddress,
+          tokenId: trade.tokenId || '',
+          endDate: trade.endDate,
+          isCrypto: isCryptoPosition(undefined, trade.marketSlug, undefined),
+          strategy: positionStrategy,
+        });
+      }
+
+      log('TRADE', `✅ [DRY_RUN] BUY: ${execShares.toFixed(1)} shares @ $${execPrice.toFixed(3)} | Caixa Restante: $${financialState.availableCash.toFixed(2)}`);
+
+    } else if (trade.side === 'SELL') {
+      const existingPos = realPositions.get(posKey);
+
+      if (existingPos && existingPos.size > 0) {
+        const closedShares = existingPos.size;
+        const grossProfit = (execPrice - existingPos.avgEntryPrice) * closedShares;
+        const feeTotal = DRY_RUN_FEE_PCT * (existingPos.avgEntryPrice + execPrice) * closedShares;
+        const profit = grossProfit - feeTotal;
+        const tradeProceeds = closedShares * execPrice;
+        const costBasis = closedShares * existingPos.avgEntryPrice;
+        realizedPnl = profit;
+
+        // Libertar balanços
+        financialState.committedCapital = Math.max(0, (financialState.committedCapital || 0) - costBasis);
+        financialState.availableCash = (financialState.availableCash || 0) + tradeProceeds;
+
+        realPositions.delete(posKey);
+
+        // 🔴 LIMPEZA DA CACHE DE PREÇOS/MERCADO PARA EVITAR CONFLITOS EM CICLOS REPETIDOS (EX: 15MIN)
+        if (typeof liveMarketPrices !== 'undefined' && liveMarketPrices instanceof Map) {
+          liveMarketPrices.delete(posKey);
+        }
+
+        log('TRADE', `✅ [DRY_RUN] SELL: ${closedShares.toFixed(1)} shares | PnL: $${profit.toFixed(2)} | Novo Caixa: $${financialState.availableCash.toFixed(2)}`);
+        recordTrade(profit, strat);
+      }
+    }
+  } else {
+    // 🔴 MODO PRODUÇÃO (Live): Sincroniza posições reais / chama portfólio manager se necessário
+    log('TRADE', `✅ [LIVE] Trade processado com sucesso pela exchange.`);
+    setupPortfolioManager(sdk);
+  }
+
+  void persistTradeExecution({
+    mode: isDryRun ? 'DRY_RUN' : 'LIVE',
+    strategy: positionStrategy,
+    posKey,
+    marketSlug,
+    outcome: trade.outcome,
+    tokenId: trade.tokenId || '',
+    side: trade.side,
+    size: execShares,
+    price: execPrice,
+    cost: tradeCost,
+    realizedPnl,
+    traderAddress: trade.traderAddress,
+  });
+
+  updateDashboard();
+}
+
+function processTradeExecution_(sdk: PolymarketSDK, trade: SmartMoneyTrade, result: OrderResult) {
   const isDryRun = CONFIG.dryRun ?? false;
   const modeTag = isDryRun ? '🧪 [DRY_RUN]' : '🔴 [LIVE]';
 
@@ -896,7 +1077,8 @@ function processTradeExecution(sdk: PolymarketSDK, trade: SmartMoneyTrade, resul
           traderAddress: trade.traderAddress,
           tokenId: trade.tokenId || '',
           endDate: trade.endDate,
-          isCrypto: isCryptoPosition(undefined, trade.marketSlug, undefined)
+          isCrypto: isCryptoPosition(undefined, trade.marketSlug, undefined),
+          strategy: trade.strategy
         });
         console.log(realPositions);
       }
@@ -1579,6 +1761,24 @@ function isCryptoPosition(title?: string, slug?: string, eventSlug?: string): bo
   return cryptoKeywords.some(keyword => searchableText.includes(keyword));
 }
 
+function detectStrategy(pos: any, allPositions: any[], existingStrategy?: PositionStrategy): PositionStrategy {
+  // 1. Mantém se já estava marcado como MARKET_MAKING
+  if (existingStrategy === 'MARKET_MAKING') return 'MARKET_MAKING';
+
+  // 2. Mesma slug + mesma quantidade (ex.: perna Yes e No de Market Making)
+  const slug = pos?.slug || pos?.eventSlug || pos?.marketSlug;
+  const size = Number(pos?.size) || 0;
+  if (slug && size > 0) {
+    const sameSlugAndSize = allPositions.filter(
+      (p) => (p?.slug || p?.eventSlug || p?.marketSlug) === slug && Math.abs((Number(p?.size) || 0) - size) < 1e-4
+    );
+    if (sameSlugAndSize.length >= 2) return 'MARKET_MAKING';
+  }
+
+  // 3. Caso contrário: crypto -> DIRECT_TRADING, resto -> SMART_MONEY
+  return isCryptoPosition(pos?.title, pos?.slug, pos?.eventSlug) ? 'DIRECT_TRADING' : 'SMART_MONEY';
+}
+
 async function setupPortfolioManager(sdk: PolymarketSDK) {
   log('INFO', 'Iniciando Gestor de Portfólio...');
 
@@ -1626,6 +1826,7 @@ async function setupPortfolioManager(sdk: PolymarketSDK) {
         const endDate = parseEndDate(p.endDate, marketSlug);
 
         if (size > 0 && posKey && marketSlug) {
+          
           realPositions.set(posKey, {
             marketSlug,
             outcome: p.outcome,
@@ -1636,7 +1837,8 @@ async function setupPortfolioManager(sdk: PolymarketSDK) {
             traderAddress: p.proxyWallet || targetWalletAddress,
             tokenId,
             endDate,
-            isCrypto: isCryptoPosition(p.title, p.slug, p.eventSlug)
+            isCrypto: isCryptoPosition(p.title, p.slug, p.eventSlug),
+            strategy: detectStrategy(p, positions)
           });
         }
       }
@@ -1728,6 +1930,7 @@ async function setupPortfolioManager(sdk: PolymarketSDK) {
               existing.tokenId = tokenId;
               existing.endDate = parseEndDate(p.endDate, marketSlug);
               existing.isCrypto = isCryptoPosition(p.title, p.slug, p.eventSlug);
+              existing.strategy = detectStrategy(p, enrichedPositions, existing.strategy);
               // 🛡️ NOTA: O timestamp NÃO é tocado aqui, preservando a idade real da posição para o Stop-Loss!
             }
           } else {
@@ -1741,7 +1944,8 @@ async function setupPortfolioManager(sdk: PolymarketSDK) {
               traderAddress: p.proxyWallet || targetWalletAddress,
               tokenId,
               endDate: parseEndDate(p.endDate, marketSlug),
-              isCrypto: isCryptoPosition(p.title, p.slug, p.eventSlug)
+              isCrypto: isCryptoPosition(p.title, p.slug, p.eventSlug),
+              strategy: detectStrategy(p, enrichedPositions)
             });
           }
         }

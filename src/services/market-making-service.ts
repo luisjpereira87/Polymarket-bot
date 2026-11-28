@@ -1,4 +1,5 @@
 import { GammaMarket, MarketSearchParams } from "../clients/gamma-api";
+import { SmartMoneyTrade } from "./smart-money-service";
 
 export interface PassiveMarketCandidate {
   slug: string;
@@ -943,7 +944,7 @@ export class PassiveQuotingEngine {
       };
     }
 
-    const syntheticTrade = {
+    const syntheticTrade: SmartMoneyTrade = {
       traderAddress: `PassiveMM-${order.side}`,
       marketSlug: order.slug,
       side: 'BUY',
@@ -956,6 +957,7 @@ export class PassiveQuotingEngine {
       isSmartMoney: false,
       endDate: order.endDate ?? new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
       outcome: order.outcome,
+      strategy: 'MARKET_MAKING'
     };
 
     if (isDryRun) {
@@ -1015,15 +1017,58 @@ export class PassiveQuotingEngine {
   }
 
   private logStatus(): void {
-    const openCount = Array.from(this.orders.values()).filter((o) => o.status === 'OPEN').length;
+    const openOrders = Array.from(this.orders.values()).filter((o) => o.status === 'OPEN');
+    const openCount = openOrders.length;
     const filledCount = Array.from(this.orders.values()).filter((o) => o.status === 'FILLED').length;
     const totalRealizedPnl = Array.from(this.inventories.values()).reduce(
       (acc, i) => acc + i.realizedPairPnlUsd,
       0
     );
+
+    const pendingDetails: string[] = [];
+
+    for (const [key, inv] of this.inventories.entries()) {
+      const yesQty = Number((inv as any).yesShares ?? (inv as any).yesFilled ?? 0);
+      const noQty = Number((inv as any).noShares ?? (inv as any).noFilled ?? 0);
+      const diff = yesQty - noQty;
+
+      if (Math.abs(diff) <= 1e-4) continue;
+
+      const missingOutcome = diff > 0 ? 'NO' : 'YES';
+      const missingQty = Math.abs(diff);
+      const slug = (inv as any).slug || (inv as any).marketSlug || String(key);
+
+      // Procura ordem OPEN correspondente ao mercado e outcome em falta
+      const matchingOpenOrder = openOrders.find((o: any) => {
+        const sameMarket =
+          o.slug === slug ||
+          o.marketSlug === slug ||
+          (inv as any).conditionId && o.conditionId === (inv as any).conditionId;
+        const sameOutcome = String(o.outcome || '').toUpperCase() === missingOutcome;
+        return sameMarket && sameOutcome;
+      });
+
+      const orderPrice = Number(matchingOpenOrder?.price ?? 0);
+      const fillTargetPrice = Number(
+        (matchingOpenOrder as any)?.fillPrice ??
+        (matchingOpenOrder as any)?.targetPrice ??
+        (inv as any)?.[`bestAsk${missingOutcome}`] ??
+        orderPrice
+      );
+
+      const orderPriceStr = orderPrice > 0 ? `$${orderPrice.toFixed(3)}` : 'sem ordem';
+      const targetStr = fillTargetPrice > 0 ? `$${fillTargetPrice.toFixed(3)}` : 'N/A';
+
+      pendingDetails.push(
+        `${slug} [falta ${missingQty.toFixed(1)} ${missingOutcome} | ordem: ${orderPriceStr} | alvo fill: ${targetStr}]`
+      );
+    }
+
+    const pendingSuffix = pendingDetails.length > 0 ? ` | Pendentes: ${pendingDetails.join('; ')}` : '';
+
     console.log(
       'PASSIVE_MM',
-      `📈 Estado: ${openCount} abertas | ${filledCount} preenchidas | PnL pares fechado: $${totalRealizedPnl.toFixed(4)} | WS eventos: ${this.wsEventsCount}`
+      `📈 Estado: ${openCount} abertas | ${filledCount} preenchidas | PnL pares fechado: $${totalRealizedPnl.toFixed(4)} | WS eventos: ${this.wsEventsCount}${pendingSuffix}`
     );
   }
 }

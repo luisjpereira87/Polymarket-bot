@@ -604,4 +604,5 @@ export interface TradePositions {
   endDate: Date;
   lockedFloor?: number;
   isCrypto: boolean;
+  strategy: 'SMART_MONEY' | 'DIRECT_TRADING' | 'MARKET_MAKING';
 }

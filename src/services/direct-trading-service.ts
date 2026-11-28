@@ -331,7 +331,8 @@ export class DirectTradingService {
             timestamp: Date.now(),
             isSmartMoney: false,
             endDate: validEndDate,
-            outcome: targetToken.outcome
+            outcome: targetToken.outcome,
+            strategy: 'DIRECT_TRADING'
         };
 
         const isDryRun = config.dryRun ?? false;
