@@ -893,7 +893,7 @@ export class SmartMoneyService {
     };
   }
 
-  async subscribePositionPricesWithExecution(
+  async subscribePositionPricesWithExecution_old(
     realPositions: Map<string, TradePositions>,
     options: {
       takeProfitPercent?: number;
@@ -946,10 +946,10 @@ export class SmartMoneyService {
         return;
       }
 
-      if (position.traderAddress?.includes('PASSIVE_MM')) {
+      if (position.traderAddress?.startsWith('PassiveMM')) {
         return; // ou return no handler daquela posição
       }
-
+      
       console.log(
         `[SmartMoneyService] 📈 [WS Preço Unificado] ${posKey} | Entrada: $${position.avgEntryPrice.toFixed(4)} | Atual: $${currentPrice.toFixed(4)} | PnL: ${pnlPercent >= 0 ? '+' : ''}${pnlPercent.toFixed(2)}%`
       );
@@ -1263,7 +1263,7 @@ export class SmartMoneyService {
     };
   }
 
-  async subscribePositionPricesWithExecution_(
+  async subscribePositionPricesWithExecution(
     realPositions: Map<string, TradePositions>,
     options: {
       takeProfitPercent?: number;
@@ -1276,7 +1276,8 @@ export class SmartMoneyService {
       executeTradeHandler?: (trade: SmartMoneyTrade, result: OrderResult) => void;
     } = {}
   ): Promise<{ id: string; unsubscribe: () => void }> {
-    const takeProfit = options.takeProfitPercent ?? 100.0;
+    //const takeProfit = options.takeProfitPercent ?? 100.0;
+    const takeProfit = options.takeProfitPercent ?? 25.0;
     const stopLoss = options.stopLossPercent ?? -50.0;
     //const stopLoss = -40.0;
     const maxDurationMs = options.maxTradeDurationMinutes ? options.maxTradeDurationMinutes * 60 * 1000 : null;
@@ -1398,7 +1399,7 @@ export class SmartMoneyService {
 
       //const shouldExit = effectiveTakeProfit || effectiveFloor || effectiveStopLoss || isTimeout || isMarketClosed;
       //const shouldExit =  effectiveStopLoss || isTimeout || isMarketClosed;
-      const shouldExit = isTimeout || isMarketClosed;
+      const shouldExit = isTimeout || isMarketClosed || effectiveTakeProfit;
 
       if (shouldExit) {
         let actionType = '🎯 Take-Profit';

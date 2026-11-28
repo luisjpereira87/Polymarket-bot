@@ -67,7 +67,7 @@ export function SmartMoneyPanel({ state }: SmartMoneyPanelProps) {
           <span>Recent Whale Activity</span>
           <span className="text-gray-600">{signals.length} signals</span>
         </div>
-        
+
         <div className="space-y-2 max-h-64 overflow-y-auto">
           {signals.length === 0 ? (
             <div className="bg-poly-dark/30 rounded-xl p-8 text-center">
@@ -76,44 +76,60 @@ export function SmartMoneyPanel({ state }: SmartMoneyPanelProps) {
               <div className="text-xs text-gray-500 mt-1">Signals appear when whales make trades</div>
             </div>
           ) : (
-            signals.slice(0, 10).map((signal) => (
-              <div
-                key={signal.id}
-                className="flex items-center justify-between p-3 bg-poly-dark/50 rounded-xl border border-white/5 hover:border-white/10 transition-colors"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="text-xs text-gray-500 font-mono w-16">
-                    {formatTime(signal.timestamp)}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <div className="w-6 h-6 rounded-full bg-gradient-to-br from-purple-400 to-pink-400" />
-                    <code className="text-purple-400 text-xs font-mono">
-                      {shortenAddress(signal.wallet)}
-                    </code>
-                  </div>
-                  <span
-                    className={`badge text-xs ${
-                      signal.side === 'BUY' ? 'badge-green' : 'badge-red'
-                    }`}
-                  >
-                    {signal.side}
-                  </span>
-                </div>
-                <div className="flex items-center gap-4">
-                  <span className="text-gray-400 text-sm truncate max-w-[180px]" title={signal.market}>
-                    {signal.market.length > 25 ? signal.market.slice(0, 25) + '...' : signal.market}
-                  </span>
-                  <div className="text-right">
-                    <div className="text-white font-mono font-medium">
-                      ${signal.size.toLocaleString()}
+            signals.slice(0, 10).map((signal) => {
+              const isPassiveMm = signal.wallet.startsWith('PassiveMM');
+              const isMerge = signal.wallet.startsWith('PassiveMM') || (isPassiveMm && signal.side === 'BUY');
+
+              return (
+                <div
+                  key={signal.id}
+                  className="flex items-center justify-between p-3 bg-poly-dark/50 rounded-xl border border-white/5 hover:border-white/10 transition-colors"
+                >
+                  <div className="flex items-center gap-3">
+                    <div className="text-xs text-gray-500 font-mono w-16">
+                      {formatTime(signal.timestamp)}
                     </div>
-                    <div className="text-xs text-gray-500">
-                      @{signal.price.toFixed(2)}
+                    <div className="flex items-center gap-2">
+                      <div
+                        className={`w-6 h-6 rounded-full bg-gradient-to-br ${isPassiveMm
+                            ? 'from-cyan-400 to-indigo-500'
+                            : 'from-purple-400 to-pink-400'
+                          }`}
+                      />
+                      <code
+                        className={`text-xs font-mono ${isPassiveMm ? 'text-cyan-400' : 'text-purple-400'
+                          }`}
+                      >
+                        {shortenAddress(signal.wallet)}
+                      </code>
+                    </div>
+                    <span
+                      className={`badge text-xs ${isMerge
+                          ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30'
+                          : signal.side === 'BUY'
+                            ? 'badge-green'
+                            : 'badge-red'
+                        }`}
+                    >
+                      {isMerge ? 'MERGE' : signal.side}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-4">
+                    <span className="text-gray-400 text-sm truncate max-w-[180px]" title={signal.market}>
+                      {signal.market.length > 25 ? signal.market.slice(0, 25) + '...' : signal.market}
+                    </span>
+                    <div className="text-right">
+                      <div className="text-white font-mono font-medium">
+                        ${signal.size.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </div>
+                      <div className="text-xs text-gray-500">
+                        @{signal.price.toFixed(2)}
+                      </div>
                     </div>
                   </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
 

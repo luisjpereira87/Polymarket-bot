@@ -1,0 +1,1029 @@
+import { GammaMarket, MarketSearchParams } from "../clients/gamma-api";
+
+export interface PassiveMarketCandidate {
+  slug: string;
+  question: string;
+  conditionId?: string;
+  yesTokenId?: string;
+  noTokenId?: string;
+  bestBid: number;
+  bestAsk: number;
+  midpoint: number;
+  initialMidpoint: number;
+  spread: number;
+  spreadPct: number;
+  midDelta: number;
+  stabilityScore: number;
+  liquidity: number;
+  volume24h: number;
+  endDate?: Date;
+  seenCount: number;
+}
+
+export interface PassiveScannerOptions {
+  intervalMs?: number;
+  minSpread?: number;
+  maxSpread?: number;
+  minLiquidity?: number;
+  minHoursToClose?: number;
+  maxHoursToClose?: number;
+  minPrice?: number;
+  maxPrice?: number;
+  topN?: number;
+  verifyTopWithOrderbook?: boolean;
+  onCandidatesUpdated?: (candidates: PassiveMarketCandidate[]) => void;
+}
+
+interface MidpointHistoryEntry {
+  midpoint: number;
+  initialMidpoint: number;
+  updatedAt: number;
+  seenCount: number;
+}
+
+export class PassiveMarketMakingService {
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private isScanning = false;
+  private history = new Map<string, MidpointHistoryEntry>();
+
+  constructor(
+    private readonly gammaApiClient: {
+      getMarkets: (params?: MarketSearchParams) => Promise<GammaMarket[]>;
+    },
+    private readonly orderbookService?: {
+      getBestBidPrice: (tokenId: string) => Promise<number | null>;
+      getBestAskPrice?: (tokenId: string) => Promise<number | null>;
+    }
+  ) { }
+
+  startScanner(options: PassiveScannerOptions = {}): void {
+    if (this.timer) {
+      console.warn('[PassiveMMService] ⚠️ Scanner já está em execução.');
+      return;
+    }
+
+    const intervalMs = options.intervalMs ?? 2 * 60 * 1000;
+    console.log(`[PassiveMMService] 🚀 Scanner iniciado (intervalo: ${Math.round(intervalMs / 1000)}s, modo: LOG ONLY)`);
+
+    void this.runScan(options);
+    this.timer = setInterval(() => {
+      void this.runScan(options);
+    }, intervalMs);
+  }
+
+  stopScanner(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+      console.log('[PassiveMMService] 🛑 Scanner parado.');
+    }
+  }
+
+  getTrackedHistorySize(): number {
+    return this.history.size;
+  }
+
+  async runScan(options: PassiveScannerOptions = {}): Promise<PassiveMarketCandidate[]> {
+    if (this.isScanning) return [];
+    this.isScanning = true;
+
+    const minSpread = options.minSpread ?? 0.03;
+    const maxSpread = options.maxSpread ?? 0.12;
+    const minLiquidity = options.minLiquidity ?? 2000;
+    const minHoursToClose = options.minHoursToClose ?? 24;
+    const maxHoursToClose = options.maxHoursToClose ?? 168; // Máximo 7 dias até fechar
+    const minPrice = options.minPrice ?? 0.15;
+    const maxPrice = options.maxPrice ?? 0.85;
+    const topN = options.topN ?? 10;
+    const verifyTopWithOrderbook = options.verifyTopWithOrderbook ?? true;
+
+    try {
+      const markets = await this.fetchMarkets();
+      const minCloseTimestamp = Date.now() + minHoursToClose * 60 * 60 * 1000;
+      const maxCloseTimestamp = Date.now() + maxHoursToClose * 60 * 60 * 1000;
+      const candidates: PassiveMarketCandidate[] = [];
+
+      const stats = {
+        totalFetched: markets.length,
+        inactiveOrClosed: 0,
+        crypto: 0,
+        closingSoon: 0,
+        closingTooFar: 0,
+        lowLiquidity: 0,
+        missingBidAsk: 0,
+        extremePrice: 0,
+        spreadTooTight: 0,
+        spreadTooWide: 0,
+        matched: 0,
+      };
+
+      for (const market of markets) {
+        const slug = market.slug;
+        if (!slug || market.closed || market.active === false) {
+          stats.inactiveOrClosed++;
+          continue;
+        }
+
+        if (this.isCryptoMarketSlug(slug, market.question, market.tags ?? [])) {
+          stats.crypto++;
+          continue;
+        }
+
+        if (/^(wta|atp|itf|cs2|lol|dota2|nba|nhl|nfl|mlb)-/i.test(slug)) {
+          continue;
+        }
+
+        if (!market.endDate) {
+          stats.closingTooFar++;
+          continue;
+        }
+
+        const endMs = new Date(market.endDate).getTime();
+        if (!Number.isFinite(endMs) || endMs <= 0 || endMs < minCloseTimestamp) {
+          stats.closingSoon++;
+          continue;
+        }
+        if (endMs > maxCloseTimestamp) {
+          stats.closingTooFar++;
+          continue;
+        }
+
+        const liquidity = Number(market.liquidity ?? 0);
+        if (liquidity < minLiquidity) {
+          stats.lowLiquidity++;
+          continue;
+        }
+
+        const bestBid = Number(market.bestBid ?? 0);
+        const bestAsk = Number(market.bestAsk ?? 0);
+
+        if (bestBid <= 0 || bestAsk <= 0 || bestAsk <= bestBid) {
+          stats.missingBidAsk++;
+          continue;
+        }
+
+        if (bestBid < minPrice || bestAsk > maxPrice) {
+          stats.extremePrice++;
+          continue;
+        }
+
+        const spread = Number((bestAsk - bestBid).toFixed(4));
+        if (spread < minSpread) {
+          stats.spreadTooTight++;
+          continue;
+        }
+        if (spread > maxSpread) {
+          stats.spreadTooWide++;
+          continue;
+        }
+
+        const midpoint = Number(((bestBid + bestAsk) / 2).toFixed(4));
+        const prev = this.history.get(slug);
+        const midDelta = prev ? Number(Math.abs(midpoint - prev.midpoint).toFixed(4)) : 0;
+        const initialMidpoint = prev ? prev.initialMidpoint : midpoint;
+        const seenCount = (prev?.seenCount ?? 0) + 1;
+
+        this.history.set(slug, {
+          midpoint,
+          initialMidpoint,
+          updatedAt: Date.now(),
+          seenCount,
+        });
+
+        const spreadPct = Number(((spread / midpoint) * 100).toFixed(2));
+        const stabilityScore = Number((spread - midDelta * 2 + Math.min(seenCount, 10) * 0.001).toFixed(4));
+        const tokenIds = Array.isArray(market.clobTokenIds) ? market.clobTokenIds : [];
+
+        candidates.push({
+          slug,
+          question: market.question || slug,
+          conditionId: market.conditionId,
+          yesTokenId: tokenIds[0],
+          noTokenId: tokenIds[1],
+          bestBid,
+          bestAsk,
+          midpoint,
+          initialMidpoint,
+          spread,
+          spreadPct,
+          midDelta,
+          stabilityScore,
+          liquidity,
+          volume24h: Number(market.volume24hr ?? 0),
+          endDate: market.endDate,
+          seenCount,
+        });
+
+        stats.matched++;
+      }
+
+      console.log('[PassiveMMService] 🔎 Diagnóstico:', stats);
+
+      candidates.sort((a, b) => b.stabilityScore - a.stabilityScore);
+      const top = candidates.slice(0, topN);
+
+      if (verifyTopWithOrderbook && this.orderbookService?.getBestBidPrice && this.orderbookService?.getBestAskPrice) {
+        for (const item of top.slice(0, 5)) {
+          if (!item.yesTokenId) continue;
+          try {
+            const [liveBid, liveAsk] = await Promise.all([
+              this.orderbookService.getBestBidPrice(item.yesTokenId),
+              this.orderbookService.getBestAskPrice(item.yesTokenId),
+            ]);
+            if (liveBid !== null && liveAsk !== null && liveAsk > liveBid) {
+              item.bestBid = liveBid;
+              item.bestAsk = liveAsk;
+              item.midpoint = Number(((liveBid + liveAsk) / 2).toFixed(4));
+              item.spread = Number((liveAsk - liveBid).toFixed(4));
+              item.spreadPct = Number(((item.spread / item.midpoint) * 100).toFixed(2));
+            }
+          } catch {
+            // Mantém valores da Gamma API se o CLOB falhar pontualmente
+          }
+        }
+      }
+
+      this.logSummary(candidates.length, top);
+      options.onCandidatesUpdated?.(top);
+      return top;
+    } catch (err) {
+      console.error('[PassiveMMService] ❌ Erro durante scan de mercados:', err);
+      return [];
+    } finally {
+      this.isScanning = false;
+    }
+  }
+
+  private async fetchMarkets(): Promise<GammaMarket[]> {
+    const pageSize = 100;
+    const pages = 4;
+    const all: GammaMarket[] = [];
+
+    for (let page = 0; page < pages; page++) {
+      const batch = await this.gammaApiClient.getMarkets({
+        active: true,
+        closed: false,
+        limit: pageSize,
+        offset: page * pageSize,
+        order: 'volume24hr',
+        ascending: false,
+      });
+
+      all.push(...batch);
+      if (batch.length < pageSize) break;
+    }
+
+    return Array.from(
+      new Map(all.map((m) => [m.conditionId || m.slug || m.id, m])).values()
+    );
+  }
+
+  private logSummary(totalMatched: number, top: PassiveMarketCandidate[]): void {
+    console.log(`[PassiveMMService] 📊 Scan concluído: ${totalMatched} candidatos | Top ${top.length}:`);
+    for (const c of top) {
+      console.log(
+        `  • [${c.seenCount}x] ${c.slug} | Bid: $${c.bestBid.toFixed(3)} | Ask: $${c.bestAsk.toFixed(3)} | Diff: $${c.spread.toFixed(3)} (${c.spreadPct}%) | ΔMid: $${c.midDelta.toFixed(3)} | Vol24h: $${Math.round(c.volume24h)} | Liq: $${Math.round(c.liquidity)}`
+      );
+    }
+  }
+
+  private isCryptoMarketSlug(slug: string, question = '', tags: string[] = []): boolean {
+    const s = slug.toLowerCase();
+    const q = question.toLowerCase();
+    const joinedTags = tags.join(' ').toLowerCase();
+
+    if (/-(5m|15m|1h|4h)-\d+/.test(s) || s.includes('up-or-down')) return true;
+
+    const cryptoSlugPatterns = [
+      /\b(btc|eth|sol|xrp|ada|doge|avax|link|dot|ltc|sui|bnb|matic|pol|arb|op|tia|sei|near|apt|ton)\b/,
+      /\b(bitcoin|ethereum|solana|ripple|cardano|dogecoin|avalanche|chainlink|polkadot|litecoin|binance)\b/,
+    ];
+
+    return cryptoSlugPatterns.some((rx) => rx.test(s)) || /\bcrypto\b/.test(joinedTags) || /\bcrypto\b/.test(q);
+  }
+}
+
+export interface WsBookCacheEntry {
+  bestBid?: number;
+  bestAsk?: number;
+  updatedAt: number;
+}
+
+export interface PassiveQuotingConfig {
+  enabled: boolean;
+  dryRun?: boolean;
+  checkIntervalMs?: number;
+  maxActiveMarkets?: number;
+  maxInventoryUsdPerSide?: number;
+  minSeenCount?: number;
+  maxTotalDrift?: number;
+  maxAdverseMoveToCancel?: number;
+  wsMarketUrl?: string;
+  wsMaxStaleMs?: number;
+  amount: () => number;
+  isCanTrade?: () => boolean;
+  positions?: () => Map<string, unknown> | null;
+  availableCash?: () => number;
+  onReserveCash?: (amountUsd: number) => void;
+  onReleaseCash?: (amountUsd: number) => void;
+}
+
+export interface PassivePairMergeEvent {
+  slug: string;
+  conditionId?: string;
+  question?: string;
+  yesTokenId?: string;
+  noTokenId?: string;
+  matchedShares: number;
+  avgYesPrice: number;
+  avgNoPrice: number;
+  pairCostUsd: number;
+  payoutUsd: number;
+  realizedPnlUsd: number;
+  isDryRun: boolean;
+}
+
+export interface PassiveQuotingCallbacks {
+  onTrade?: (
+    trade: any,
+    result: { success: boolean; errorMsg?: string }
+  ) => Promise<void> | void;
+  onPairMerged?: (event: PassivePairMergeEvent) => Promise<void> | void;
+}
+
+export interface DryRunQuoteOrder {
+  id: string;
+  slug: string;
+  conditionId?: string;
+  question?: string;
+  endDate?: Date;
+  side: 'BUY_YES' | 'BUY_NO';
+  outcome: 'Yes' | 'No';
+  tokenId: string;
+  price: number;
+  sizeUsd: number;
+  shares: number;
+  createdAt: number;
+  status: 'OPEN' | 'FILLED' | 'CANCELLED';
+  filledAt?: number;
+  cancelReason?: string;
+}
+
+export interface PassiveMarketInventory {
+  slug: string;
+  yesShares: number;
+  noShares: number;
+  yesCostUsd: number;
+  noCostUsd: number;
+  completedPairs: number;
+  realizedPairPnlUsd: number;
+}
+
+export class PassiveQuotingEngine {
+  private timer: NodeJS.Timeout | null = null;
+  private isTicking = false;
+  private candidates = new Map<string, PassiveMarketCandidate>();
+  private orders = new Map<string, DryRunQuoteOrder>();
+  private inventories = new Map<string, PassiveMarketInventory>();
+  private orderSeq = 0;
+
+  private ws: WebSocket | null = null;
+  private wsReconnectTimer: NodeJS.Timeout | null = null;
+  private wsPingTimer: NodeJS.Timeout | null = null;
+  private subscribedAssets = new Set<string>();
+  private bookCache = new Map<string, WsBookCacheEntry>();
+  private evaluatingOrderIds = new Set<string>();
+  private currentConfig: PassiveQuotingConfig | null = null;
+  private currentCallbacks: PassiveQuotingCallbacks = {};
+  private wsEventsCount = 0;
+
+  constructor(
+    private readonly orderbookService?: {
+      getBestBidPrice?: (tokenId: string) => Promise<number | null>;
+      getBestAskPrice?: (tokenId: string) => Promise<number | null>;
+    },
+    private readonly tradingService?: {
+      createMarketOrder?: (params: {
+        tokenId: string;
+        side: 'BUY' | 'SELL';
+        amount: number;
+      }) => Promise<{ success: boolean; errorMsg?: string }>;
+    }
+  ) { }
+
+  public updateCandidates(candidates: PassiveMarketCandidate[]): void {
+    this.candidates.clear();
+    const assetsToWatch: string[] = [];
+
+    for (const c of candidates) {
+      this.candidates.set(c.slug, c);
+      if (c.yesTokenId) assetsToWatch.push(c.yesTokenId);
+      if (c.noTokenId) assetsToWatch.push(c.noTokenId);
+    }
+
+    this.subscribeAssets(assetsToWatch);
+  }
+
+  public async startLoop(
+    config: PassiveQuotingConfig,
+    callbacks: PassiveQuotingCallbacks = {}
+  ) {
+    if (!config.enabled) {
+      console.log('PASSIVE_MM', 'Serviço de Passive Quoting está desativado na configuração.');
+      return;
+    }
+
+    this.currentConfig = config;
+    this.currentCallbacks = callbacks;
+
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+
+    this.connectMarketWs(config.wsMarketUrl ?? 'wss://ws-subscriptions-clob.polymarket.com/ws/market');
+
+    const intervalMs = config.checkIntervalMs ?? 30_000;
+    console.log(
+      'PASSIVE_MM',
+      `🚀 A iniciar Passive Quoting Engine (${config.dryRun ? 'DRY RUN' : 'LIVE'}) | Intervalo: ${Math.round(intervalMs / 1000)}s`
+    );
+
+    await this.executeTick(config, callbacks);
+
+    this.timer = setInterval(() => {
+      void this.executeTick(config, callbacks);
+    }, intervalMs);
+
+    return {
+      unsubscribe: () => this.stop(),
+    };
+  }
+
+  public stop(): void {
+    if (this.timer) clearInterval(this.timer);
+    if (this.wsReconnectTimer) clearTimeout(this.wsReconnectTimer);
+    if (this.wsPingTimer) clearInterval(this.wsPingTimer);
+    if (this.ws) this.ws.close();
+
+    this.timer = null;
+    this.wsReconnectTimer = null;
+    this.wsPingTimer = null;
+    this.ws = null;
+    this.subscribedAssets.clear();
+    console.log('PASSIVE_MM', '🛑 Passive Quoting Engine parado.');
+  }
+
+  /**
+   * Simula o preenchimento completo de um par (BUY_YES + BUY_NO) em DRY RUN
+   * para validar o fluxo de entrada, emparelhamento e fecho no bot/dashboard.
+   */
+  public async simulateCompletePair(targetSlug?: string): Promise<void> {
+    if (!(this.currentConfig?.dryRun ?? true)) {
+      console.warn('PASSIVE_MM', '⚠️ simulateCompletePair só está disponível em DRY RUN.');
+      return;
+    }
+
+    const market =
+      (targetSlug ? this.candidates.get(targetSlug) : undefined) ??
+      Array.from(this.candidates.values())[0];
+
+    if (!market || !market.yesTokenId || !market.noTokenId) {
+      console.warn('PASSIVE_MM', '⚠️ Sem candidato com yesTokenId e noTokenId para simular par.');
+      return;
+    }
+
+    const pairBudgetUsd = (this.currentConfig?.amount() || 5) * 2;
+    const yesPrice = this.roundPrice(Math.min(market.bestBid, 0.48));
+    const noPrice = this.roundPrice(Math.min(1 - market.bestAsk, 0.48));
+    const combinedPrice = yesPrice + noPrice;
+
+    if (combinedPrice <= 0 || combinedPrice >= 1) {
+      console.warn('PASSIVE_MM', '⚠️ Preços combinados inválidos para simular par de merge.');
+      return;
+    }
+
+    const matchedShares = Number((pairBudgetUsd / combinedPrice).toFixed(4));
+    if (matchedShares <= 0) {
+      console.warn('PASSIVE_MM', '⚠️ Quantidade de shares calculada inválida para simular par.');
+      return;
+    }
+
+    const yesOrder = this.placeQuoteOrder({
+      slug: market.slug,
+      conditionId: market.conditionId,
+      question: market.question,
+      endDate: market.endDate ? new Date(market.endDate) : undefined,
+      side: 'BUY_YES',
+      outcome: 'Yes',
+      tokenId: market.yesTokenId,
+      price: yesPrice,
+      shares: matchedShares,
+      isDryRun: true,
+    });
+
+    const noOrder = this.placeQuoteOrder({
+      slug: market.slug,
+      conditionId: market.conditionId,
+      question: market.question,
+      endDate: market.endDate ? new Date(market.endDate) : undefined,
+      side: 'BUY_NO',
+      outcome: 'No',
+      tokenId: market.noTokenId,
+      price: noPrice,
+      shares: matchedShares,
+      isDryRun: true,
+    });
+
+    if (yesOrder) {
+      await this.handleOrderFill(yesOrder, market, true, this.currentCallbacks);
+    }
+    if (noOrder) {
+      await this.handleOrderFill(noOrder, market, true, this.currentCallbacks);
+    }
+    this.logStatus();
+  }
+
+  private connectMarketWs(url: string): void {
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+
+    try {
+      const socket = new WebSocket(url);
+      this.ws = socket;
+
+      socket.onopen = () => {
+        console.log('PASSIVE_MM', '🔌 WebSocket de mercado CLOB ligado.');
+
+        if (this.wsPingTimer) clearInterval(this.wsPingTimer);
+        this.wsPingTimer = setInterval(() => {
+          if (socket.readyState === WebSocket.OPEN) socket.send('PING');
+        }, 15_000);
+
+        if (this.subscribedAssets.size > 0) {
+          socket.send(
+            JSON.stringify({
+              assets_ids: Array.from(this.subscribedAssets),
+              type: 'market',
+            })
+          );
+        }
+      };
+
+      socket.onmessage = (event) => {
+        void this.handleWsMessage(event.data);
+      };
+
+      socket.onerror = (err) => {
+        console.warn('PASSIVE_MM', '⚠️ Erro no WebSocket CLOB:', err);
+      };
+
+      socket.onclose = () => {
+        if (this.wsPingTimer) clearInterval(this.wsPingTimer);
+        this.wsPingTimer = null;
+        this.ws = null;
+
+        if (this.currentConfig?.enabled) {
+          this.wsReconnectTimer = setTimeout(() => this.connectMarketWs(url), 5_000);
+        }
+      };
+    } catch (err) {
+      console.warn('PASSIVE_MM', '⚠️ Falha ao abrir WebSocket CLOB:', err);
+    }
+  }
+
+  private subscribeAssets(tokenIds: string[]): void {
+    const newIds = tokenIds.filter((id) => id && !this.subscribedAssets.has(id));
+    if (newIds.length === 0) return;
+
+    for (const id of newIds) this.subscribedAssets.add(id);
+
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(
+        JSON.stringify({
+          assets_ids: newIds,
+          operation: 'subscribe',
+        })
+      );
+    }
+  }
+
+  private async handleWsMessage(rawData: unknown): Promise<void> {
+    const text = typeof rawData === 'string' ? rawData : String(rawData ?? '');
+    if (!text || text === 'PONG') return;
+
+    let parsed: any;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return;
+    }
+
+    const events = Array.isArray(parsed) ? parsed : [parsed];
+    const touchedTokens = new Set<string>();
+
+    for (const ev of events) {
+      if (!ev || typeof ev !== 'object') continue;
+
+      if (ev.event_type === 'book' && ev.asset_id) {
+        const bids = Array.isArray(ev.bids) ? ev.bids : [];
+        const asks = Array.isArray(ev.asks) ? ev.asks : [];
+        const bestBid = bids.length > 0 ? Math.max(...bids.map((b: any) => Number(b.price ?? 0))) : undefined;
+        const bestAsk = asks.length > 0 ? Math.min(...asks.map((a: any) => Number(a.price ?? 1))) : undefined;
+
+        this.bookCache.set(String(ev.asset_id), {
+          bestBid: bestBid && bestBid > 0 ? bestBid : undefined,
+          bestAsk: bestAsk && bestAsk < 1 ? bestAsk : undefined,
+          updatedAt: Date.now(),
+        });
+        touchedTokens.add(String(ev.asset_id));
+      } else if (ev.event_type === 'price_change' && Array.isArray(ev.price_changes)) {
+        for (const ch of ev.price_changes) {
+          if (!ch?.asset_id) continue;
+          const tokenId = String(ch.asset_id);
+          const prev = this.bookCache.get(tokenId) ?? { updatedAt: Date.now() };
+          const nextBid = ch.best_bid !== undefined ? Number(ch.best_bid) : prev.bestBid;
+          const nextAsk = ch.best_ask !== undefined ? Number(ch.best_ask) : prev.bestAsk;
+
+          this.bookCache.set(tokenId, {
+            bestBid: nextBid && nextBid > 0 ? nextBid : prev.bestBid,
+            bestAsk: nextAsk && nextAsk < 1 ? nextAsk : prev.bestAsk,
+            updatedAt: Date.now(),
+          });
+          touchedTokens.add(tokenId);
+        }
+      }
+    }
+
+    if (touchedTokens.size === 0) return;
+    this.wsEventsCount++;
+
+    if (this.currentConfig?.enabled && (this.currentConfig.dryRun ?? true)) {
+      for (const order of this.orders.values()) {
+        if (order.status !== 'OPEN' || !touchedTokens.has(order.tokenId) || this.evaluatingOrderIds.has(order.id)) {
+          continue;
+        }
+
+        const entry = this.bookCache.get(order.tokenId);
+        const market = this.candidates.get(order.slug);
+        if (!entry?.bestAsk || !market || entry.bestAsk > order.price) continue;
+
+        this.evaluatingOrderIds.add(order.id);
+        try {
+          await this.handleOrderFill(order, market, true, this.currentCallbacks);
+        } finally {
+          this.evaluatingOrderIds.delete(order.id);
+        }
+      }
+    }
+  }
+
+  private async executeTick(
+    config: PassiveQuotingConfig,
+    callbacks: PassiveQuotingCallbacks
+  ): Promise<void> {
+    if (this.isTicking) return;
+    this.isTicking = true;
+
+    try {
+      if (config.isCanTrade && !config.isCanTrade()) return;
+
+      const maxActiveMarkets = config.maxActiveMarkets ?? 2;
+      const maxInventoryUsdPerSide = config.maxInventoryUsdPerSide ?? 20;
+      const minSeenCount = config.minSeenCount ?? 3;
+      const maxTotalDrift = config.maxTotalDrift ?? 0.02;
+      const maxAdverseMoveToCancel = config.maxAdverseMoveToCancel ?? 0.006;
+      const orderSizeUsd = config.amount() || 5;
+      const isDryRun = config.dryRun ?? true;
+      const currentPositions = typeof config.positions === 'function' ? config.positions() : null;
+
+      this.subscribeAssets(
+        Array.from(this.orders.values())
+          .filter((o) => o.status === 'OPEN')
+          .map((o) => o.tokenId)
+      );
+
+      for (const order of this.orders.values()) {
+        if (order.status !== 'OPEN' || this.evaluatingOrderIds.has(order.id)) continue;
+
+        const market = this.candidates.get(order.slug);
+        if (!market) continue;
+
+        const liveAsk = await this.getLiveAskForSide(order, market, config.wsMaxStaleMs ?? 15_000);
+        if (liveAsk === null) continue;
+
+        this.evaluatingOrderIds.add(order.id);
+        try {
+          if (liveAsk <= order.price) {
+            await this.handleOrderFill(order, market, isDryRun, callbacks);
+            continue;
+          }
+
+          const sideMid = order.side === 'BUY_YES' ? market.midpoint : 1 - market.midpoint;
+          const impliedSideMid = order.price + market.spread / 2;
+          if (impliedSideMid - sideMid > maxAdverseMoveToCancel) {
+            this.cancelOrder(order, `Movimento adverso de ${(impliedSideMid - sideMid).toFixed(4)}`);
+          }
+        } finally {
+          this.evaluatingOrderIds.delete(order.id);
+        }
+      }
+
+      const eligible = Array.from(this.candidates.values())
+        .filter((c) => {
+          const drift = Math.abs(c.midpoint - c.initialMidpoint);
+          return c.seenCount >= minSeenCount && drift <= maxTotalDrift && c.yesTokenId && c.noTokenId;
+        })
+        .slice(0, maxActiveMarkets);
+
+      for (const market of eligible) {
+        const inv = this.getOrCreateInventory(market.slug);
+        const openOrders = Array.from(this.orders.values()).filter(
+          (o) => o.slug === market.slug && o.status === 'OPEN'
+        );
+        const hasOpenYes = openOrders.some((o) => o.side === 'BUY_YES');
+        const hasOpenNo = openOrders.some((o) => o.side === 'BUY_NO');
+
+        const yesPrice = this.roundPrice(market.bestBid);
+        const noPrice = this.roundPrice(1 - market.bestAsk);
+        if (yesPrice <= 0.02 || yesPrice >= 0.98 || noPrice <= 0.02 || noPrice >= 0.98) continue;
+
+        const combinedPrice = yesPrice + noPrice;
+        if (combinedPrice <= 0 || combinedPrice >= 1) continue;
+
+        const maxSharesByBudget = (orderSizeUsd * 2) / combinedPrice;
+        const remainingYesCap = Math.max(0, maxInventoryUsdPerSide - inv.yesCostUsd) / yesPrice;
+        const remainingNoCap = Math.max(0, maxInventoryUsdPerSide - inv.noCostUsd) / noPrice;
+        const targetShares = Number(
+          Math.min(maxSharesByBudget, remainingYesCap, remainingNoCap).toFixed(4)
+        );
+
+        if (targetShares <= 0) continue;
+
+        if (!hasOpenYes && !currentPositions?.has(`${market.slug}-Yes`)) {
+          this.placeQuoteOrder({
+            slug: market.slug,
+            conditionId: market.conditionId,
+            question: market.question,
+            endDate: market.endDate ? new Date(market.endDate) : undefined,
+            side: 'BUY_YES',
+            outcome: 'Yes',
+            tokenId: market.yesTokenId!,
+            price: yesPrice,
+            shares: targetShares,
+            isDryRun,
+          });
+        }
+
+        if (!hasOpenNo && !currentPositions?.has(`${market.slug}-No`)) {
+          this.placeQuoteOrder({
+            slug: market.slug,
+            conditionId: market.conditionId,
+            question: market.question,
+            endDate: market.endDate ? new Date(market.endDate) : undefined,
+            side: 'BUY_NO',
+            outcome: 'No',
+            tokenId: market.noTokenId!,
+            price: noPrice,
+            shares: targetShares,
+            isDryRun,
+          });
+        }
+      }
+
+      this.logStatus();
+    } catch (err) {
+      console.error('ERROR', `❌ Erro no tick do PassiveQuotingEngine: ${(err as Error).message}`);
+    } finally {
+      this.isTicking = false;
+    }
+  }
+
+  private async getLiveAskForSide(
+    order: DryRunQuoteOrder,
+    market: PassiveMarketCandidate,
+    maxStaleMs: number
+  ): Promise<number | null> {
+    const cached = this.bookCache.get(order.tokenId);
+    if (cached?.bestAsk !== undefined && Date.now() - cached.updatedAt <= maxStaleMs) {
+      return cached.bestAsk;
+    }
+
+    if (this.orderbookService?.getBestAskPrice) {
+      const ask = await this.orderbookService.getBestAskPrice(order.tokenId);
+      if (ask !== null) {
+        this.bookCache.set(order.tokenId, {
+          ...(this.bookCache.get(order.tokenId) ?? {}),
+          bestAsk: ask,
+          updatedAt: Date.now(),
+        });
+        return ask;
+      }
+    }
+
+    return order.side === 'BUY_YES' ? market.bestAsk : this.roundPrice(1 - market.bestBid);
+  }
+
+  private placeQuoteOrder(input: {
+    slug: string;
+    conditionId?: string;
+    question?: string;
+    endDate?: Date;
+    side: 'BUY_YES' | 'BUY_NO';
+    outcome: 'Yes' | 'No';
+    tokenId: string;
+    price: number;
+    sizeUsd?: number;
+    shares?: number;
+    isDryRun: boolean;
+  }): DryRunQuoteOrder | null {
+    const shares =
+      input.shares !== undefined
+        ? Number(input.shares.toFixed(4))
+        : Number(((input.sizeUsd ?? 0) / input.price).toFixed(4));
+
+    const sizeUsd =
+      input.sizeUsd !== undefined && input.shares === undefined
+        ? Number(input.sizeUsd.toFixed(4))
+        : Number((shares * input.price).toFixed(4));
+
+    if (shares <= 0 || sizeUsd <= 0) return null;
+
+    if (input.isDryRun && this.currentConfig?.availableCash) {
+      const cash = this.currentConfig.availableCash();
+      if (cash < sizeUsd) {
+        console.log(
+          'PASSIVE_MM',
+          `[SIMULATION] ❌ Cotação ${input.side} ignorada em ${input.slug}: caixa insuficiente ($${cash.toFixed(2)}) para $${sizeUsd.toFixed(2)}.`
+        );
+        return null;
+      }
+      this.currentConfig.onReserveCash?.(sizeUsd);
+    }
+
+    const id = `pmm_${++this.orderSeq}`;
+
+    const order: DryRunQuoteOrder = {
+      id,
+      slug: input.slug,
+      conditionId: input.conditionId,
+      question: input.question,
+      endDate: input.endDate,
+      side: input.side,
+      outcome: input.outcome,
+      tokenId: input.tokenId,
+      price: input.price,
+      sizeUsd,
+      shares,
+      createdAt: Date.now(),
+      status: 'OPEN',
+    };
+
+    this.orders.set(id, order);
+
+    const prefix = input.isDryRun ? '🧪 [DRY RUN]' : '🟢 [LIVE]';
+    const cashAfterOpen = this.currentConfig?.availableCash?.() ?? 0;
+    console.log(
+      'PASSIVE_MM',
+      `${prefix} Cotação aberta ${id} | ${order.slug} | ${order.side} @ $${order.price.toFixed(3)} ($${order.sizeUsd} / ${order.shares} sh) | Caixa: $${cashAfterOpen.toFixed(2)}`
+    );
+
+    return order;
+  }
+
+  private async handleOrderFill(
+    order: DryRunQuoteOrder,
+    market: PassiveMarketCandidate,
+    isDryRun: boolean,
+    callbacks: PassiveQuotingCallbacks
+  ): Promise<void> {
+    order.status = 'FILLED';
+    order.filledAt = Date.now();
+
+    const inv = this.getOrCreateInventory(order.slug);
+    if (order.side === 'BUY_YES') {
+      inv.yesShares = Number((inv.yesShares + order.shares).toFixed(4));
+      inv.yesCostUsd = Number((inv.yesCostUsd + order.sizeUsd).toFixed(4));
+    } else {
+      inv.noShares = Number((inv.noShares + order.shares).toFixed(4));
+      inv.noCostUsd = Number((inv.noCostUsd + order.sizeUsd).toFixed(4));
+    }
+
+    let mergeEvent: PassivePairMergeEvent | null = null;
+    const matchedShares = Math.min(inv.yesShares, inv.noShares);
+
+    if (matchedShares > 0) {
+      const avgYesPrice = inv.yesShares > 0 ? inv.yesCostUsd / inv.yesShares : 0;
+      const avgNoPrice = inv.noShares > 0 ? inv.noCostUsd / inv.noShares : 0;
+      const pairCost = Number((matchedShares * (avgYesPrice + avgNoPrice)).toFixed(4));
+      const pairPayout = Number(matchedShares.toFixed(4));
+      const pairPnl = Number((pairPayout - pairCost).toFixed(4));
+
+      inv.yesShares = Number((inv.yesShares - matchedShares).toFixed(4));
+      inv.noShares = Number((inv.noShares - matchedShares).toFixed(4));
+      inv.yesCostUsd = Math.max(0, Number((inv.yesCostUsd - matchedShares * avgYesPrice).toFixed(4)));
+      inv.noCostUsd = Math.max(0, Number((inv.noCostUsd - matchedShares * avgNoPrice).toFixed(4)));
+      inv.completedPairs = Number((inv.completedPairs + matchedShares).toFixed(4));
+      inv.realizedPairPnlUsd = Number((inv.realizedPairPnlUsd + pairPnl).toFixed(4));
+
+      mergeEvent = {
+        slug: order.slug,
+        conditionId: order.conditionId ?? market.conditionId,
+        question: order.question ?? market.question,
+        yesTokenId: market.yesTokenId,
+        noTokenId: market.noTokenId,
+        matchedShares,
+        avgYesPrice: Number(avgYesPrice.toFixed(4)),
+        avgNoPrice: Number(avgNoPrice.toFixed(4)),
+        pairCostUsd: pairCost,
+        payoutUsd: pairPayout,
+        realizedPnlUsd: pairPnl,
+        isDryRun,
+      };
+    }
+
+    const syntheticTrade = {
+      traderAddress: `PassiveMM-${order.side}`,
+      marketSlug: order.slug,
+      side: 'BUY',
+      size: order.shares,
+      price: order.price,
+      tokenId: order.tokenId,
+      conditionId: order.conditionId,
+      traderName: `PassiveMM (${order.side})`,
+      timestamp: Date.now(),
+      isSmartMoney: false,
+      endDate: order.endDate ?? new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+      outcome: order.outcome,
+    };
+
+    if (isDryRun) {
+      console.log(
+        'SIGNAL',
+        `🧪 [DRY RUN] Fill Passive MM (${order.side}) em ${(market.question || order.slug).slice(0, 35)} @ $${order.price.toFixed(3)}`
+      );
+      await callbacks.onTrade?.(syntheticTrade, { success: true });
+    } else if (this.tradingService?.createMarketOrder) {
+      const res = await this.tradingService.createMarketOrder({
+        tokenId: order.tokenId,
+        side: 'BUY',
+        amount: order.sizeUsd,
+      });
+      await callbacks.onTrade?.(syntheticTrade, res);
+    }
+
+    if (mergeEvent) {
+      await callbacks.onPairMerged?.(mergeEvent);
+    }
+  }
+
+  private cancelOrder(order: DryRunQuoteOrder, reason: string): void {
+    const wasOpen = order.status === 'OPEN';
+    order.status = 'CANCELLED';
+    order.cancelReason = reason;
+
+    if (wasOpen && (this.currentConfig?.dryRun ?? true)) {
+      this.currentConfig?.onReleaseCash?.(order.sizeUsd);
+    }
+
+    console.log(
+      'PASSIVE_MM',
+      `🗑️ Cancelada ${order.id} | ${order.slug} | ${order.side} | Motivo: ${reason}`
+    );
+  }
+
+  private getOrCreateInventory(slug: string): PassiveMarketInventory {
+    let inv = this.inventories.get(slug);
+    if (!inv) {
+      inv = {
+        slug,
+        yesShares: 0,
+        noShares: 0,
+        yesCostUsd: 0,
+        noCostUsd: 0,
+        completedPairs: 0,
+        realizedPairPnlUsd: 0,
+      };
+      this.inventories.set(slug, inv);
+    }
+    return inv;
+  }
+
+  private roundPrice(value: number): number {
+    return Number(Math.max(0.001, Math.min(0.999, value)).toFixed(3));
+  }
+
+  private logStatus(): void {
+    const openCount = Array.from(this.orders.values()).filter((o) => o.status === 'OPEN').length;
+    const filledCount = Array.from(this.orders.values()).filter((o) => o.status === 'FILLED').length;
+    const totalRealizedPnl = Array.from(this.inventories.values()).reduce(
+      (acc, i) => acc + i.realizedPairPnlUsd,
+      0
+    );
+    console.log(
+      'PASSIVE_MM',
+      `📈 Estado: ${openCount} abertas | ${filledCount} preenchidas | PnL pares fechado: $${totalRealizedPnl.toFixed(4)} | WS eventos: ${this.wsEventsCount}`
+    );
+  }
+}

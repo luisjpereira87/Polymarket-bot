@@ -234,6 +234,7 @@ import { createUnifiedCache, type UnifiedCache } from './core/unified-cache.js';
 import { BinanceService } from './services/binance-service.js';
 import { DipArbService } from './services/dip-arb-service.js';
 import { DirectTradingService } from './services/direct-trading-service.js';
+import { PassiveMarketMakingService, PassiveQuotingEngine } from './services/market-making-service.js';
 import { MarketService } from './services/market-service.js';
 import { OrderbookService } from './services/orderbook-service.js';
 import { RealtimeServiceV2 } from './services/realtime-service-v2.js';
@@ -264,6 +265,8 @@ export class PolymarketSDK {
   public readonly dipArb: DipArbService;
   public readonly directTrading: DirectTradingService;
   public readonly orderbook: OrderbookService;
+  public readonly marketMaking: PassiveMarketMakingService;
+  public readonly passiveQuotingEngine: PassiveQuotingEngine;
 
   // Initialization state
   private _initialized = false;
@@ -319,6 +322,13 @@ export class PolymarketSDK {
     );
 
     this.directTrading = new DirectTradingService(this.tradingService, this.markets, this.binance, this.orderbook);
+
+    this.marketMaking = new PassiveMarketMakingService(
+      this.gammaApi,
+      this.orderbook
+    );
+
+    this.passiveQuotingEngine = new PassiveQuotingEngine(this.orderbook, this.tradingService);
   }
 
   // ===== Static Factory Methods =====

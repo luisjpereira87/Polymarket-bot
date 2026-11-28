@@ -146,6 +146,32 @@ let CONFIG = {
     maxSizePerTrade: 1.5,
   },
 
+  passiveMarketMaking: {
+    enabled: process.env.PASSIVE_MM === 'true',
+    scanIntervalMs: 2 * 60 * 1000,
+    checkIntervalMs: 30_000,
+
+    minSpread: 0.02,
+    maxSpread: 0.12,
+    minLiquidity: 10000,
+    minHoursToClose: 48,
+    minPrice: 0.05,
+    maxPrice: 0.95,
+    topN: 10,
+
+    maxActiveMarkets: 2,
+    maxInventoryUsdPerSide: 3, // ajustado para banca pequena ($10 default)
+    minSeenCount: 3,
+    maxTotalDrift: 0.02,
+    maxAdverseMoveToCancel: 0.006,
+
+    minTradeValueUSD: 1.0,
+    minTradeSize: 1.0,
+    maxTradeSize: 5.0,
+    capitalPercentage: 0.05,
+    maxSizePerTrade: 1.5,
+  },
+
   dryRun: process.env.DRY_RUN !== 'false',
 };
 
@@ -313,14 +339,22 @@ function canTrade(isCryptoMarket: boolean = false): boolean {
   const baseMaxPositions = Math.max(1, CONFIG.risk.maxOpenPositions);
   let availableSlots = Math.max(1, baseMaxPositions - currentLosses);
 
-  // 5. Se for entrada cripto e o PnL estiver negativo, limita a 1 posição de cada vez
-  const currentPnl = state.totalPnL ?? 0; // Ajusta se o campo no teu state tiver outro nome (ex: sessionPnl / totalPnl)
+  // 5. Se for entrada cripto e o PnL estiver negativo, limita a 1 posição cripto de cada vez
+  const currentPnl = state.totalPnL ?? 0;
   if (isCryptoMarket && currentPnl < 0) {
     availableSlots = 1;
   }
 
-  // 6. Verificação do limite de posições abertas
-  if (realPositions.size >= availableSlots) {
+  // 6. Verificação do limite de posições abertas (filtra apenas cripto quando isCryptoMarket === true)
+  const openPositionsCount = isCryptoMarket
+    ? Array.from(realPositions.values()).filter((pos) => Boolean(pos.isCrypto)).length
+    : realPositions.size;
+
+  if (openPositionsCount >= availableSlots) {
+    log(
+      'INFO',
+      `🔒 [canTrade] Bloqueado: abertas=${openPositionsCount}/${availableSlots} (totalMap=${realPositions.size}, isCrypto=${isCryptoMarket}, pnl=${currentPnl.toFixed(2)}, losses=${currentLosses})`
+    );
     return false;
   }
 
@@ -784,8 +818,10 @@ function processTradeExecution(sdk: PolymarketSDK, trade: SmartMoneyTrade, resul
   const outcomeSuffix = trade.outcome ? `-${trade.outcome}` : '';
   const posKey = `${marketSlug}${outcomeSuffix}`;
 
+  const isPassiveMm = Boolean(trade.traderAddress?.startsWith('PassiveMM-'));
+
   let execPrice = trade.price;
-  if (isDryRun && trade.side === 'BUY') {
+  if (isDryRun && trade.side === 'BUY' && !isPassiveMm) {
     const cachedPrice = liveMarketPrices.get(posKey);
     if (cachedPrice && cachedPrice > 0) {
       if (cachedPrice !== trade.price) {
@@ -1377,6 +1413,130 @@ async function setupDirectTrading(sdk: PolymarketSDK) {
   );
 }
 
+async function setupMarketMaking(sdk: PolymarketSDK) {
+  let didSimulateTest = false;
+
+  sdk.marketMaking.startScanner({
+    intervalMs: CONFIG.passiveMarketMaking.scanIntervalMs ?? 2 * 60 * 1000,
+    minSpread: CONFIG.passiveMarketMaking.minSpread ?? 0.02,
+    maxSpread: CONFIG.passiveMarketMaking.maxSpread ?? 0.12,
+    minLiquidity: CONFIG.passiveMarketMaking.minLiquidity ?? 10000,
+    minHoursToClose: CONFIG.passiveMarketMaking.minHoursToClose ?? 48,
+    minPrice: CONFIG.passiveMarketMaking.minPrice ?? 0.05,
+    maxPrice: CONFIG.passiveMarketMaking.maxPrice ?? 0.95,
+    topN: CONFIG.passiveMarketMaking.topN ?? 10,
+    onCandidatesUpdated: (candidates) => {
+      sdk.passiveQuotingEngine.updateCandidates(candidates);
+
+      // Dispara 1 simulação completa no arranque em DRY_RUN para validar todo o fluxo
+      /** 
+      if (CONFIG.dryRun && !didSimulateTest && candidates.length > 0) {
+        didSimulateTest = true;
+        void sdk.passiveQuotingEngine.simulateCompletePair();
+      }
+      **/
+    },
+  });
+
+  return sdk.passiveQuotingEngine.startLoop(
+    {
+      enabled: CONFIG.passiveMarketMaking.enabled,
+      dryRun: CONFIG.dryRun,
+      checkIntervalMs: CONFIG.passiveMarketMaking.checkIntervalMs ?? 30_000,
+      maxActiveMarkets: CONFIG.passiveMarketMaking.maxActiveMarkets ?? 2,
+      maxInventoryUsdPerSide: CONFIG.passiveMarketMaking.maxInventoryUsdPerSide ?? 20,
+      minSeenCount: CONFIG.passiveMarketMaking.minSeenCount ?? 3,
+      maxTotalDrift: CONFIG.passiveMarketMaking.maxTotalDrift ?? 0.02,
+      maxAdverseMoveToCancel: CONFIG.passiveMarketMaking.maxAdverseMoveToCancel ?? 0.006,
+      amount: () =>
+        calculateDynamicTradeAmount(
+          financialState.availableCash ?? state.usdcBalance,
+          state.consecutiveLosses,
+          CONFIG.passiveMarketMaking
+        ),
+      isCanTrade: () => canTrade(true),
+      positions: () => realPositions,
+      availableCash: () => financialState.availableCash ?? 0,
+      onReserveCash: (amountUsd) => {
+        financialState.availableCash = Number(
+          ((financialState.availableCash ?? 0) - amountUsd).toFixed(4)
+        );
+      },
+      onReleaseCash: (amountUsd) => {
+        financialState.availableCash = Number(
+          ((financialState.availableCash ?? 0) + amountUsd).toFixed(4)
+        );
+      },
+    },
+    {
+      onTrade: async (trade, result) => {
+        processTradeExecution(sdk, trade, result);
+      },
+      onPairMerged: async (event) => {
+        const yesKey = `${event.slug}-Yes`;
+        const noKey = `${event.slug}-No`;
+        const yesPos = realPositions.get(yesKey);
+        const noPos = realPositions.get(noKey);
+
+        let actualPairCost = event.pairCostUsd;
+        if (event.isDryRun && yesPos && noPos) {
+          actualPairCost = Number(
+            ((yesPos.avgEntryPrice + noPos.avgEntryPrice) * event.matchedShares).toFixed(4)
+          );
+        }
+
+        const netProfit = Number((event.payoutUsd - actualPairCost).toFixed(4));
+
+        log(
+          'TRADE',
+          `🔄 [MERGE] ${event.slug} | ${event.matchedShares.toFixed(4)} pares | Custo: $${actualPairCost.toFixed(4)} -> Payout: $${event.payoutUsd.toFixed(4)} | PnL: $${netProfit.toFixed(4)}`
+        );
+
+        // Limpa posições emparelhadas de realPositions e liveMarketPrices em DRY_RUN e LIVE
+        for (const [key, pos] of realPositions.entries()) {
+          const sameMarket =
+            key === yesKey ||
+            key === noKey ||
+            (pos as any)?.marketSlug === event.slug ||
+            key.startsWith(`${event.slug}-`);
+          const isPassive =
+            key.includes('PassiveMM') ||
+            String((pos as any)?.traderAddress ?? '').startsWith('PassiveMM');
+
+          if (sameMarket && (key === yesKey || key === noKey || isPassive)) {
+            const currentSize = Number((pos as any)?.size ?? event.matchedShares);
+            const remaining = Number((currentSize - event.matchedShares).toFixed(4));
+            if (remaining <= 0.001) {
+              realPositions.delete(key);
+              if (typeof liveMarketPrices !== 'undefined' && liveMarketPrices instanceof Map) {
+                liveMarketPrices.delete(key);
+              }
+            } else {
+              realPositions.set(key, { ...pos, size: remaining });
+            }
+          }
+        }
+
+        if (event.isDryRun) {
+          financialState.committedCapital = Math.max(
+            0,
+            Number(((financialState.committedCapital || 0) - actualPairCost).toFixed(4))
+          );
+          financialState.availableCash = Number(
+            ((financialState.availableCash || 0) + event.payoutUsd).toFixed(4)
+          );
+
+          recordTrade(netProfit, strategyOf({ traderAddress: 'PassiveMM-MERGE' } as any));
+        } else if (event.conditionId) {
+          setupPortfolioManager(sdk);
+        }
+
+        updateDashboard();
+      },
+    }
+  );
+}
+
 function parseEndDate(rawEndDate: any, marketSlug?: string): Date {
   // 1. PRIORIDADE MÁXIMA: Tentar extrair o timestamp do slug (ex: btc-updown-15m-1790774100)
   // Como os mercados de 15m têm sempre o timestamp no nome, isto é 100% determinístico.
@@ -1805,6 +1965,7 @@ async function main() {
   await setupDipArb(sdk);
 
   await setupPriceMonitor(sdk);
+  await setupMarketMaking(sdk);
   //await startExpirationWatchdog(sdk);
 
   // 2. Atualiza a lista de carteiras do Smart Money automaticamente a cada 2 horas

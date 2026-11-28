@@ -1,0 +1,88 @@
+Meia-diferença bid/ask medida nos logs (mediana de 2800 amostras): 0.0050
+Fee 1.56% sobre a entrada (placeholder) | avaliação: últimos 14 dias | tabela: 16 dias anteriores
+
+BTC:
+  a descarregar 2591186 klines de 1 s de BTCUSDT (2592 pedidos, 4 em paralelo)...
+    100/2592    200/2592    300/2592    400/2592    500/2592    600/2592    700/2592    800/2592    900/2592    1000/2592    1100/2592    1200/2592    1300/2592    1400/2592    1500/2592    1600/2592    1700/2592    1800/2592    1900/2592    2000/2592    2100/2592    2200/2592    2300/2592    2400/2592    2500/2592
+  tabela: 1520 janelas anteriores à avaliação | ajuste P(Up)=Φ(α+β·z) por fase:
+    min 1-2: α=-0.07 β=0.95 | min 3-4: α=-0.07 β=0.90 | min 5-6: α=-0.08 β=0.93 | min 7-8: α=-0.09 β=0.95 | min 9-10: α=-0.09 β=0.96 | min 11-12: α=-0.02 β=0.96 | min 13-14: α=-0.00 β=0.86
+  BTC: 1341 janelas, 0 já em cache, 1341 a obter (4 em paralelo)...
+    100/1341    200/1341    300/1341    400/1341    500/1341    600/1341    700/1341    800/1341    900/1341    1000/1341    1100/1341    1200/1341    1300/1341
+
+Observações (lado × janela × minuto): 26316 | janelas distintas: 1341 avaliadas
+Descartadas: sem histórico=0 | sem klines/σ=0 | sem ajuste=0 | mercado não resolvido=0 | ask fora de 0.05-0.95=5542
+
+(a) POR FASE DA JANELA
+   grupo        |     n | ask est | P justa | edge implícito/share  | PnL realizado/share
+   min 1-2      |  4591 | 0.505   | 0.500   | -0.0129 (±0.0017) | -0.0129 (±0.0137)
+   min 3-4      |  4987 | 0.504   | 0.499   | -0.0129 (±0.0017) | -0.0129 (±0.0126)
+   min 5-6      |  4734 | 0.502   | 0.497   | -0.0128 (±0.0019) | -0.0131 (±0.0124)
+   min 7-8      |  4302 | 0.498   | 0.494   | -0.0127 (±0.0022) | -0.0130 (±0.0123)
+   min 9-10     |  3809 | 0.496   | 0.491   | -0.0126 (±0.0025) | -0.0126 (±0.0128)
+   min 11-12    |  2961 | 0.493   | 0.489   | -0.0123 (±0.0033) | -0.0129 (±0.0143)
+   min 13-14    |   932 | 0.489   | 0.486   | -0.0108 (±0.0084) | -0.0110 (±0.0260)
+   TODAS        | 26316 | 0.500   | 0.495   | -0.0127 (±0.0009) | -0.0128 (±0.0052)
+
+(b) POR FAIXA DE ASK ESTIMADO
+   grupo        |     n | ask est | P justa | edge implícito/share  | PnL realizado/share
+   0.00-0.20    |  3971 | 0.121   | 0.144   | +0.0217 (±0.0020) | -0.0067 (±0.0098)
+   0.20-0.35    |  4118 | 0.275   | 0.295   | +0.0155 (±0.0022) | -0.0013 (±0.0136)
+   0.35-0.50    |  4882 | 0.421   | 0.426   | -0.0012 (±0.0020) | -0.0106 (±0.0138)
+   0.50-0.65    |  4947 | 0.570   | 0.557   | -0.0219 (±0.0019) | -0.0159 (±0.0138)
+   0.65-0.80    |  4324 | 0.718   | 0.689   | -0.0402 (±0.0022) | -0.0227 (±0.0135)
+   0.80-1.00    |  4074 | 0.876   | 0.842   | -0.0478 (±0.0020) | -0.0190 (±0.0102)
+
+(c) O MERCADO (preço do histórico, sem spread) É MAIS CONFIANTE DO QUE A HISTÓRIA? (lado favorito, P justa >= 0.5)
+   grupo        |     n | preço médio | P justa média | preço − P justa
+   min 1-2      |  2295 | 0.621       | 0.631         | -0.010
+   min 3-4      |  2490 | 0.676       | 0.672         | +0.004
+   min 5-6      |  2353 | 0.705       | 0.699         | +0.006
+   min 7-8      |  2120 | 0.736       | 0.726         | +0.011
+   min 9-10     |  1868 | 0.750       | 0.740         | +0.010
+   min 11-12    |  1442 | 0.760       | 0.750         | +0.010
+   min 13-14    |   450 | 0.743       | 0.734         | +0.008
+
+(d) CONSISTÊNCIA DIA A DIA (edge implícito e PnL realizado médios por dia)
+   dia        |     n | edge implícito | PnL realizado
+   2026-11-11 |   246 |  -0.0129       | -0.0132
+   2026-11-12 |  1836 |  -0.0128       | -0.0118
+   2026-11-13 |  1845 |  -0.0127       | -0.0133
+   2026-11-14 |  1621 |  -0.0129       | -0.0125
+   2026-11-15 |  1775 |  -0.0127       | -0.0126
+   2026-11-16 |  2018 |  -0.0126       | -0.0133
+   2026-11-17 |  1897 |  -0.0125       | -0.0128
+   2026-11-18 |  2033 |  -0.0128       | -0.0133
+   2026-11-19 |  1954 |  -0.0126       | -0.0129
+   2026-11-20 |  1823 |  -0.0126       | -0.0133
+   2026-11-21 |  1759 |  -0.0127       | -0.0116
+   2026-11-22 |  1911 |  -0.0125       | -0.0127
+   2026-11-23 |  2017 |  -0.0125       | -0.0134
+   2026-11-24 |  2034 |  -0.0128       | -0.0127
+   2026-11-25 |  1547 |  -0.0125       | -0.0132
+
+(e) POR MOEDA
+   grupo        |     n | ask est | P justa | edge implícito/share  | PnL realizado/share
+   BTC          | 26316 | 0.500   | 0.495   | -0.0127 (±0.0009) | -0.0128 (±0.0052)
+
+(f) MAPA DE EDGE IMPLÍCITO (pontos por share; n entre parênteses). Colunas: z do LADO COMPRADO
+   fase                z<-1      -1..-0.5       -0.5..0        0..0.5        0.5..1          1..2          z>=2
+   min 1-2         -6.4(89)     -3.0(510)    -1.1(1697)    -1.5(1697)     +0.4(510)      +3.7(86)             -
+   min 3-4        -2.9(340)     +0.1(738)    +0.0(1419)    -2.6(1419)     -2.7(738)     +0.1(318)             -
+   min 5-6        -2.0(457)     +0.5(761)    +0.2(1163)    -2.8(1163)     -3.1(761)     -0.9(394)      +3.9(35)
+   min 7-8        -1.7(598)     +1.8(685)     +0.8(899)     -3.4(899)     -4.4(684)     -1.1(497)      +3.7(40)
+   min 9-10       -1.2(608)     +2.0(636)     +0.5(697)     -3.1(697)     -4.6(636)     -1.4(505)      +4.4(30)
+   min 11-12      -1.0(523)     +2.5(527)     -1.0(469)     -1.6(469)     -5.0(526)     -1.7(425)             -
+   min 13-14      -1.6(173)     +2.4(154)     +0.6(155)     -3.1(155)     -4.8(152)     -0.0(131)             -
+
+(g) MELHORES CÉLULAS (n>=50), por edge implícito
+   min 1-2 × 1..2           n=   86 ask est.=0.83 edge=+3.7 pts (±1.1) | PnL realizado=-4.3 pts
+   min 11-12 × -1..-0.5     n=  527 ask est.=0.21 edge=+2.5 pts (±0.7) | PnL realizado=-1.1 pts
+   min 13-14 × -1..-0.5     n=  154 ask est.=0.23 edge=+2.4 pts (±2.1) | PnL realizado=-3.4 pts
+   min 9-10 × -1..-0.5      n=  636 ask est.=0.22 edge=+2.0 pts (±0.6) | PnL realizado=-2.2 pts
+   min 7-8 × -1..-0.5       n=  685 ask est.=0.22 edge=+1.8 pts (±0.5) | PnL realizado=-5.0 pts
+
+Leitura:
+ - o resultado é um LIMITE SUPERIOR do edge: o histórico é o último negócio/meio, e um preço desatualizado parece "mercado lento";
+ - procura edge implícito > 0 com o intervalo longe de 0, em células vizinhas coerentes e em VÁRIOS dias (secção d);
+ - o PnL realizado deve acompanhar o implícito; se não acompanhar, o edge não se materializa;
+ - as 3 moedas são correlacionadas e as observações da mesma janela também: os intervalos são otimistas.

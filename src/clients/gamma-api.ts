@@ -34,9 +34,9 @@
  * @module clients/gamma-api
  */
 
-import { RateLimiter, ApiType } from '../core/rate-limiter.js';
-import type { UnifiedCache } from '../core/unified-cache.js';
 import { PolymarketError } from '../core/errors.js';
+import { ApiType, RateLimiter } from '../core/rate-limiter.js';
+import type { UnifiedCache } from '../core/unified-cache.js';
 
 /** Gamma API base URL */
 const GAMMA_API_BASE = 'https://gamma-api.polymarket.com';
@@ -186,6 +186,8 @@ export interface GammaMarket {
    * Category tags (e.g., ["crypto", "bitcoin", "finance"])
    */
   tags?: string[];
+
+  clobTokenIds?: string[] | string;
 }
 
 /**
@@ -556,6 +558,7 @@ export class GammaApiClient {
   // ===== Data Normalization =====
 
   private normalizeMarket(m: Record<string, unknown>): GammaMarket {
+    const rawTokenIds = this.parseJsonArray(m.clobTokenIds, []);
     return {
       id: String(m.id || ''),
       conditionId: String(m.conditionId || ''),
@@ -594,6 +597,7 @@ export class GammaApiClient {
       image: m.image ? String(m.image) : undefined,
       icon: m.icon ? String(m.icon) : undefined,
       tags: m.tags ? this.parseJsonArray(m.tags, []) : undefined,
+      clobTokenIds: rawTokenIds.length > 0 ? rawTokenIds.map(String) : undefined,
     };
   }
 
