@@ -358,6 +358,7 @@ export interface PassiveQuotingCallbacks {
 
 export interface DryRunQuoteOrder {
   id: string;
+  orderId?: string;
   slug: string;
   conditionId?: string;
   question?: string;
@@ -408,11 +409,35 @@ export class PassiveQuotingEngine {
       getBestAskPrice?: (tokenId: string) => Promise<number | null>;
     },
     private readonly tradingService?: {
+      createLimitOrder?: (params: {
+        tokenId: string;
+        side: 'BUY' | 'SELL';
+        price: number;
+        size: number;
+        orderType?: 'GTC' | 'GTD';
+      }) => Promise<{ success: boolean; orderId?: string; errorMsg?: string }>;
       createMarketOrder?: (params: {
         tokenId: string;
         side: 'BUY' | 'SELL';
         amount: number;
       }) => Promise<{ success: boolean; errorMsg?: string }>;
+      getOrder?: (orderId: string) => Promise<{
+        id: string;
+        status: string;
+        originalSize: number;
+        filledSize: number;
+        remainingSize: number;
+        price: number;
+      } | null>;
+      getOpenOrders?: (marketId?: string) => Promise<Array<{
+        id: string;
+        status: string;
+        originalSize: number;
+        filledSize: number;
+        remainingSize: number;
+        price: number;
+      }>>;
+      cancelOrder?: (orderId: string) => Promise<{ success?: boolean; errorMsg?: string }>;
     }
   ) { }
 
@@ -514,7 +539,7 @@ export class PassiveQuotingEngine {
       return;
     }
 
-    const yesOrder = this.placeQuoteOrder({
+    const yesOrder = await this.placeQuoteOrder({
       slug: market.slug,
       conditionId: market.conditionId,
       question: market.question,
@@ -527,7 +552,7 @@ export class PassiveQuotingEngine {
       isDryRun: true,
     });
 
-    const noOrder = this.placeQuoteOrder({
+    const noOrder = await this.placeQuoteOrder({
       slug: market.slug,
       conditionId: market.conditionId,
       question: market.question,
@@ -712,7 +737,11 @@ export class PassiveQuotingEngine {
           .map((o) => o.tokenId)
       );
 
-      // 1. Avaliar fills e movimento adverso em ordens OPEN
+      if (!isDryRun) {
+        await this.syncLiveOrders();
+      }
+
+      // 1. Avaliar fills simulados (DRY_RUN) e movimento adverso em ordens OPEN
       for (const order of this.orders.values()) {
         if (order.status !== 'OPEN' || this.evaluatingOrderIds.has(order.id)) continue;
 
@@ -724,7 +753,7 @@ export class PassiveQuotingEngine {
 
         this.evaluatingOrderIds.add(order.id);
         try {
-          if (liveAsk <= order.price) {
+          if (isDryRun && liveAsk <= order.price) {
             await this.handleOrderFill(order, market, isDryRun, callbacks);
             continue;
           }
@@ -732,7 +761,7 @@ export class PassiveQuotingEngine {
           const sideMid = order.side === 'BUY_YES' ? market.midpoint : 1 - market.midpoint;
           const impliedSideMid = order.price + market.spread / 2;
           if (impliedSideMid - sideMid > maxAdverseMoveToCancel) {
-            this.cancelOrder(order, `Movimento adverso de ${(impliedSideMid - sideMid).toFixed(4)}`);
+            await this.cancelOrder(order, `Movimento adverso de ${(impliedSideMid - sideMid).toFixed(4)}`);
           }
         } finally {
           this.evaluatingOrderIds.delete(order.id);
@@ -773,7 +802,7 @@ export class PassiveQuotingEngine {
         const quotePrice = this.roundPrice(cachedAsk ?? fallbackAsk ?? 0);
         if (quotePrice <= 0.02 || quotePrice >= 0.98) continue;
 
-        this.placeQuoteOrder({
+        const placed = await this.placeQuoteOrder({
           slug: inv.slug,
           conditionId: market?.conditionId,
           question: market?.question ?? inv.slug,
@@ -785,6 +814,7 @@ export class PassiveQuotingEngine {
           shares: missingShares,
           isDryRun,
         });
+        if (!placed) continue;
       }
 
       // 3. Abrir novos pares apenas em candidatos elegíveis e sem assimetria extrema
@@ -806,7 +836,6 @@ export class PassiveQuotingEngine {
         const yesPrice = this.roundPrice(market.bestBid);
         const noPrice = this.roundPrice(1 - market.bestAsk);
 
-        // Evita posições muito assimétricas nas pontas
         if (
           yesPrice < minQuotePrice ||
           yesPrice > maxQuotePrice ||
@@ -829,7 +858,7 @@ export class PassiveQuotingEngine {
         if (targetShares < minOrderShares) continue;
 
         if (!hasOpenYes && !currentPositions?.has(`${market.slug}-Yes`)) {
-          this.placeQuoteOrder({
+          const placedYes = await this.placeQuoteOrder({
             slug: market.slug,
             conditionId: market.conditionId,
             question: market.question,
@@ -841,10 +870,11 @@ export class PassiveQuotingEngine {
             shares: targetShares,
             isDryRun,
           });
+          if (!placedYes) continue;
         }
 
         if (!hasOpenNo && !currentPositions?.has(`${market.slug}-No`)) {
-          this.placeQuoteOrder({
+          const placedNo = await this.placeQuoteOrder({
             slug: market.slug,
             conditionId: market.conditionId,
             question: market.question,
@@ -856,6 +886,7 @@ export class PassiveQuotingEngine {
             shares: targetShares,
             isDryRun,
           });
+          if (!placedNo) continue;
         }
       }
 
@@ -902,7 +933,11 @@ export class PassiveQuotingEngine {
     return order.side === 'BUY_YES' ? market.bestAsk : this.roundPrice(1 - market.bestBid);
   }
 
-  private placeQuoteOrder(input: {
+  private orderSideLabel(side: 'BUY_YES' | 'BUY_NO'): string {
+    return side === 'BUY_YES' ? 'BUY_YES' : 'BUY_NO';
+  }
+
+  private async placeQuoteOrder(input: {
     slug: string;
     conditionId?: string;
     question?: string;
@@ -914,24 +949,27 @@ export class PassiveQuotingEngine {
     sizeUsd?: number;
     shares?: number;
     isDryRun: boolean;
-  }): DryRunQuoteOrder | null {
-    const shares =
+  }): Promise<DryRunQuoteOrder | null> {
+    const minShares = Math.max(1, this.currentConfig?.minOrderShares ?? 1);
+    const minOrderUsd = this.currentConfig?.minOrderUsd ?? 1.05;
+
+    let shares =
       input.shares !== undefined
         ? Number(input.shares.toFixed(4))
         : Number(((input.sizeUsd ?? 0) / input.price).toFixed(4));
 
-    const sizeUsd =
-      input.sizeUsd !== undefined && input.shares === undefined
-        ? Number(input.sizeUsd.toFixed(4))
-        : Number((shares * input.price).toFixed(4));
+    if (!input.isDryRun && shares < minShares) {
+      shares = minShares;
+    }
+
+    const sizeUsd = Number((shares * input.price).toFixed(4));
 
     if (shares <= 0 || sizeUsd <= 0) return null;
 
-    const minOrderUsd = this.currentConfig?.minOrderUsd ?? 1.05;
     if (!input.isDryRun && sizeUsd < minOrderUsd) {
       console.log(
         'PASSIVE_MM',
-        `⚠️ [LIVE] Cotação ${input.side} ignorada em ${input.slug}: valor nocional $${sizeUsd.toFixed(2)} abaixo do mínimo $${minOrderUsd.toFixed(2)}.`
+        `⚠️ [LIVE] Limit order ${input.side} ignorada em ${input.slug}: valor $${sizeUsd.toFixed(2)} abaixo do mínimo $${minOrderUsd.toFixed(2)}.`
       );
       return null;
     }
@@ -949,6 +987,32 @@ export class PassiveQuotingEngine {
     }
 
     const id = `pmm_${++this.orderSeq}`;
+    let exchangeOrderId: string | undefined;
+
+    if (!input.isDryRun) {
+      if (!this.tradingService?.createLimitOrder) {
+        console.warn('PASSIVE_MM', `⚠️ [LIVE] tradingService.createLimitOrder indisponível para ${id}.`);
+        return null;
+      }
+
+      const res = await this.tradingService.createLimitOrder({
+        tokenId: input.tokenId,
+        side: 'BUY',
+        price: input.price,
+        size: shares,
+        orderType: 'GTC',
+      });
+
+      if (!res.success) {
+        console.warn(
+          'PASSIVE_MM',
+          `❌ [LIVE] Falha ao colocar limit order ${this.orderSideLabel(input.side)} em ${input.slug} @ $${input.price.toFixed(3)} (${shares} sh / $${sizeUsd.toFixed(2)}): ${res.errorMsg ?? 'erro desconhecido'}`
+        );
+        return null;
+      }
+
+      exchangeOrderId = res.orderId;
+    }
 
     const order: DryRunQuoteOrder = {
       id,
@@ -964,15 +1028,17 @@ export class PassiveQuotingEngine {
       shares,
       createdAt: Date.now(),
       status: 'OPEN',
+      ...(exchangeOrderId ? { orderId: exchangeOrderId } : {}),
     };
 
     this.orders.set(id, order);
 
-    const prefix = input.isDryRun ? '🧪 [DRY RUN]' : '🟢 [LIVE]';
+    const prefix = input.isDryRun ? '🧪 [DRY RUN]' : '🟢 [LIVE LIMIT]';
+    const refTag = exchangeOrderId ? ` | clobId: ${exchangeOrderId}` : '';
     const cashAfterOpen = this.currentConfig?.availableCash?.() ?? 0;
     console.log(
       'PASSIVE_MM',
-      `${prefix} Cotação aberta ${id} | ${order.slug} | ${order.side} @ $${order.price.toFixed(3)} ($${order.sizeUsd} / ${order.shares} sh) | Caixa: $${cashAfterOpen.toFixed(2)}`
+      `${prefix} Ordem aberta ${id}${refTag} | ${order.slug} | ${order.side} @ $${order.price.toFixed(3)} (${order.shares} sh / $${order.sizeUsd.toFixed(2)}) | Caixa: $${cashAfterOpen.toFixed(2)}`
     );
 
     return order;
@@ -1005,41 +1071,57 @@ export class PassiveQuotingEngine {
         'SIGNAL',
         `🧪 [DRY RUN] Fill Passive MM (${order.side}) em ${(market.question || order.slug).slice(0, 35)} @ $${order.price.toFixed(3)}`
       );
+      await this.applyFilledOrder(order, market, order.shares, true, callbacks);
       await callbacks.onTrade?.(syntheticTrade, { success: true });
-    } else {
-      if (!this.tradingService?.createMarketOrder) {
-        console.warn('PASSIVE_MM', `⚠️ [LIVE] tradingService.createMarketOrder indisponível para ${order.id}.`);
-        return;
-      }
-
-      const res = await this.tradingService.createMarketOrder({
-        tokenId: order.tokenId,
-        side: 'BUY',
-        amount: order.sizeUsd,
-      });
-
-      await callbacks.onTrade?.(syntheticTrade, res);
-
-      if (!res.success) {
-        console.warn(
-          'PASSIVE_MM',
-          `❌ [LIVE] Execução falhou para ${order.id} (${order.slug} ${order.side}): ${res.errorMsg ?? 'erro desconhecido'}`
-        );
-        return;
-      }
+      return;
     }
 
-    // Só marca FILLED e atualiza inventário após confirmação (DRY_RUN ou res.success === true)
+    if (!this.tradingService?.createMarketOrder) {
+      console.warn('PASSIVE_MM', `⚠️ [LIVE] tradingService.createMarketOrder indisponível para ${order.id}.`);
+      return;
+    }
+
+    const res = await this.tradingService.createMarketOrder({
+      tokenId: order.tokenId,
+      side: 'BUY',
+      amount: order.sizeUsd,
+    });
+
+    await callbacks.onTrade?.(syntheticTrade, res);
+
+    if (!res.success) {
+      console.warn(
+        'PASSIVE_MM',
+        `❌ [LIVE] Execução falhou para ${order.id} (${order.slug} ${order.side}): ${res.errorMsg ?? 'erro desconhecido'}`
+      );
+      return;
+    }
+
+    await this.applyFilledOrder(order, market, order.shares, false, callbacks);
+  }
+
+  private async applyFilledOrder(
+    order: DryRunQuoteOrder,
+    market: PassiveMarketCandidate | undefined,
+    actualShares: number,
+    isDryRun: boolean,
+    callbacks: PassiveQuotingCallbacks
+  ): Promise<void> {
+    const shares = Number(Math.max(0, actualShares).toFixed(4));
+    const costUsd = Number((shares * order.price).toFixed(4));
+
     order.status = 'FILLED';
     order.filledAt = Date.now();
+    order.shares = shares;
+    order.sizeUsd = costUsd;
 
     const inv = this.getOrCreateInventory(order.slug);
     if (order.side === 'BUY_YES') {
-      inv.yesShares = Number((inv.yesShares + order.shares).toFixed(4));
-      inv.yesCostUsd = Number((inv.yesCostUsd + order.sizeUsd).toFixed(4));
+      inv.yesShares = Number((inv.yesShares + shares).toFixed(4));
+      inv.yesCostUsd = Number((inv.yesCostUsd + costUsd).toFixed(4));
     } else {
-      inv.noShares = Number((inv.noShares + order.shares).toFixed(4));
-      inv.noCostUsd = Number((inv.noCostUsd + order.sizeUsd).toFixed(4));
+      inv.noShares = Number((inv.noShares + shares).toFixed(4));
+      inv.noCostUsd = Number((inv.noCostUsd + costUsd).toFixed(4));
     }
 
     let mergeEvent: PassivePairMergeEvent | null = null;
@@ -1061,10 +1143,10 @@ export class PassiveQuotingEngine {
 
       mergeEvent = {
         slug: order.slug,
-        conditionId: order.conditionId ?? market.conditionId,
-        question: order.question ?? market.question,
-        yesTokenId: market.yesTokenId,
-        noTokenId: market.noTokenId,
+        conditionId: order.conditionId ?? market?.conditionId,
+        question: order.question ?? market?.question,
+        yesTokenId: market?.yesTokenId,
+        noTokenId: market?.noTokenId,
         matchedShares,
         avgYesPrice: Number(avgYesPrice.toFixed(4)),
         avgNoPrice: Number(avgNoPrice.toFixed(4)),
@@ -1080,12 +1162,33 @@ export class PassiveQuotingEngine {
     }
   }
 
-  private cancelOrder(order: DryRunQuoteOrder, reason: string): void {
+  private async cancelOrder(order: DryRunQuoteOrder, reason: string): Promise<void> {
     const wasOpen = order.status === 'OPEN';
+    const isDryRun = this.currentConfig?.dryRun ?? true;
+
+    if (!isDryRun && wasOpen && order.orderId && this.tradingService?.cancelOrder) {
+      try {
+        const res = await this.tradingService.cancelOrder(order.orderId);
+        if (res && res.success === false) {
+          console.warn(
+            'PASSIVE_MM',
+            `⚠️ [LIVE] Cancelamento de ${order.id} (${order.orderId}) devolveu false: ${res.errorMsg ?? 'sem detalhe'}`
+          );
+          return;
+        }
+      } catch (err) {
+        console.warn(
+          'PASSIVE_MM',
+          `⚠️ [LIVE] Erro ao cancelar ${order.id} (${order.orderId}): ${err instanceof Error ? err.message : String(err)}`
+        );
+        return;
+      }
+    }
+
     order.status = 'CANCELLED';
     order.cancelReason = reason;
 
-    if (wasOpen && (this.currentConfig?.dryRun ?? true)) {
+    if (wasOpen && isDryRun) {
       this.currentConfig?.onReleaseCash?.(order.sizeUsd);
     }
 
@@ -1114,6 +1217,93 @@ export class PassiveQuotingEngine {
 
   private roundPrice(value: number): number {
     return Number(Math.max(0.001, Math.min(0.999, value)).toFixed(3));
+  }
+
+  private async syncLiveOrders(): Promise<void> {
+    const hasGetOrder = typeof this.tradingService?.getOrder === 'function';
+    const hasGetOpenOrders = typeof this.tradingService?.getOpenOrders === 'function';
+    if (!hasGetOrder && !hasGetOpenOrders) return;
+
+    const openOrdersFromApi = hasGetOpenOrders
+      ? await this.tradingService!.getOpenOrders!().catch(() => null)
+      : null;
+    const openIdsSet = openOrdersFromApi
+      ? new Set(openOrdersFromApi.map((o) => o.id))
+      : null;
+
+    for (const [localId, order] of Array.from(this.orders.entries())) {
+      const extOrderId = order.orderId;
+      if (order.status !== 'OPEN' || !extOrderId) continue;
+
+      if (openIdsSet && openIdsSet.has(extOrderId)) {
+        const remoteOpen = openOrdersFromApi!.find((o) => o.id === extOrderId);
+        if (remoteOpen && remoteOpen.filledSize > 0 && remoteOpen.remainingSize <= 1e-6) {
+          await this.finalizeLiveFill(order, remoteOpen.filledSize);
+        }
+        continue;
+      }
+
+      if (hasGetOrder) {
+        const remoteOrder = await this.tradingService!.getOrder!(extOrderId);
+        if (remoteOrder) {
+          const st = remoteOrder.status.toUpperCase();
+
+          if (
+            st === 'MATCHED' ||
+            st === 'FILLED' ||
+            (remoteOrder.originalSize > 0 && remoteOrder.filledSize >= remoteOrder.originalSize - 1e-6)
+          ) {
+            await this.finalizeLiveFill(
+              order,
+              remoteOrder.filledSize > 0 ? remoteOrder.filledSize : order.shares
+            );
+            continue;
+          }
+
+          if (st === 'CANCELLED' || st === 'CANCELED' || st === 'EXPIRED') {
+            order.status = 'CANCELLED';
+            this.orders.delete(localId);
+            console.log(
+              'PASSIVE_MM',
+              `🗑️ [LIVE LIMIT] Ordem ${localId} (${extOrderId}) fechada como ${st}.`
+            );
+            continue;
+          }
+        }
+      }
+    }
+  }
+
+  private async finalizeLiveFill(order: DryRunQuoteOrder, filledShares: number): Promise<void> {
+    if (order.status === 'FILLED') return;
+
+    const actualShares = Number(Math.max(0, filledShares).toFixed(4));
+    const actualCostUsd = Number((actualShares * order.price).toFixed(4));
+    const market = this.candidates.get(order.slug);
+
+    const syntheticTrade: SmartMoneyTrade = {
+      traderAddress: `PassiveMM-${order.side}`,
+      marketSlug: order.slug,
+      side: 'BUY',
+      size: actualShares,
+      price: order.price,
+      tokenId: order.tokenId,
+      conditionId: order.conditionId ?? market?.conditionId,
+      traderName: `PassiveMM (${order.side})`,
+      timestamp: Date.now(),
+      isSmartMoney: false,
+      endDate: order.endDate ?? new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+      outcome: order.outcome,
+      strategy: 'MARKET_MAKING',
+    };
+
+    console.log(
+      'PASSIVE_MM',
+      `✅ [LIVE LIMIT FILLED] ${order.id} | ${order.slug} | ${order.side} | ${actualShares} sh @ $${order.price.toFixed(3)} ($${actualCostUsd.toFixed(2)})`
+    );
+
+    await this.applyFilledOrder(order, market, actualShares, false, this.currentCallbacks);
+    await this.currentCallbacks.onTrade?.(syntheticTrade, { success: true });
   }
 
   private logStatus(): void {

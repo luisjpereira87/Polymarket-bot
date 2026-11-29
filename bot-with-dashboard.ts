@@ -159,8 +159,8 @@ let CONFIG = {
     minPrice: 0.15,
     maxPrice: 0.85,
     minQuotePrice: 0.15,
-    maxQuotePrice: 0.85,
-    minOrderShares: 1,
+    maxQuotePrice: 0.55,
+    minOrderShares: 5,
     minOrderUsd: 1.05,
     topN: 10,
 

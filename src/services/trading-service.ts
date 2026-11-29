@@ -918,4 +918,45 @@ export class TradingService {
       nonCryptoPnl: nonCryptoNetPnl.toFixed(2)
     };
   }
+
+  async getOrder(orderId: string): Promise<Order | null> {
+    const client = await this.ensureInitialized();
+
+    return this.rateLimiter.execute(ApiType.CLOB_API, async () => {
+      try {
+        const o: any = await (client as any).getOrder?.(orderId);
+        if (!o || !o.id) return null;
+
+        const originalSize = Number(o.original_size ?? o.size) || 0;
+        const filledSize = Number(o.size_matched ?? o.filled_size) || 0;
+
+        return {
+          id: String(o.id),
+          status: String(o.status ?? '').toUpperCase(),
+          tokenId: String(o.asset_id ?? o.tokenId ?? ''),
+          side: String(o.side ?? 'BUY').toUpperCase() as Side,
+          price: Number(o.price) || 0,
+          originalSize,
+          filledSize,
+          remainingSize: Math.max(0, originalSize - filledSize),
+          associateTrades: Array.isArray(o.associate_trades) ? o.associate_trades : [],
+          createdAt: Number(o.created_at ?? Date.now()),
+        };
+      } catch {
+        return null;
+      }
+    });
+  }
+
+  async safeCancelOrder(orderId: string): Promise<OrderResult> {
+    try {
+      return await this.cancelOrder(orderId);
+    } catch (error) {
+      return {
+        success: false,
+        orderId,
+        errorMsg: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
 }
