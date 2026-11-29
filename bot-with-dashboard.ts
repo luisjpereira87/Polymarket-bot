@@ -156,21 +156,25 @@ let CONFIG = {
     maxSpread: 0.12,
     minLiquidity: 10000,
     minHoursToClose: 48,
-    minPrice: 0.05,
-    maxPrice: 0.95,
+    minPrice: 0.15,
+    maxPrice: 0.85,
+    minQuotePrice: 0.15,
+    maxQuotePrice: 0.85,
+    minOrderShares: 1,
+    minOrderUsd: 1.05,
     topN: 10,
 
-    maxActiveMarkets: 2,
-    maxInventoryUsdPerSide: 3, // ajustado para banca pequena ($10 default)
+    maxActiveMarkets: 1,          // Começa com 1 mercado em LIVE
+    maxInventoryUsdPerSide: 3,
     minSeenCount: 3,
     maxTotalDrift: 0.02,
     maxAdverseMoveToCancel: 0.006,
 
-    minTradeValueUSD: 1.0,
-    minTradeSize: 1.0,
+    minTradeValueUSD: 2.2,
+    minTradeSize: 2.2,            // Garante ~$1.10 por perna (YES e NO)
     maxTradeSize: 5.0,
     capitalPercentage: 0.05,
-    maxSizePerTrade: 1.5,
+    maxSizePerTrade: 2.5,
   },
 
   dryRun: process.env.DRY_RUN !== 'false',
@@ -963,7 +967,7 @@ function processTradeExecution(sdk: PolymarketSDK, trade: SmartMoneyTrade, resul
   } else {
     // 🔴 MODO PRODUÇÃO (Live): Sincroniza posições reais / chama portfólio manager se necessário
     log('TRADE', `✅ [LIVE] Trade processado com sucesso pela exchange.`);
-    setupPortfolioManager(sdk);
+    //setupPortfolioManager(sdk);
   }
 
   void persistTradeExecution({
@@ -1604,8 +1608,8 @@ async function setupMarketMaking(sdk: PolymarketSDK) {
     maxSpread: CONFIG.passiveMarketMaking.maxSpread ?? 0.12,
     minLiquidity: CONFIG.passiveMarketMaking.minLiquidity ?? 10000,
     minHoursToClose: CONFIG.passiveMarketMaking.minHoursToClose ?? 48,
-    minPrice: CONFIG.passiveMarketMaking.minPrice ?? 0.05,
-    maxPrice: CONFIG.passiveMarketMaking.maxPrice ?? 0.95,
+    minPrice: CONFIG.passiveMarketMaking.minPrice ?? 0.15,
+    maxPrice: CONFIG.passiveMarketMaking.maxPrice ?? 0.85,
     topN: CONFIG.passiveMarketMaking.topN ?? 10,
     onCandidatesUpdated: (candidates) => {
       sdk.passiveQuotingEngine.updateCandidates(candidates);
@@ -1630,6 +1634,10 @@ async function setupMarketMaking(sdk: PolymarketSDK) {
       minSeenCount: CONFIG.passiveMarketMaking.minSeenCount ?? 3,
       maxTotalDrift: CONFIG.passiveMarketMaking.maxTotalDrift ?? 0.02,
       maxAdverseMoveToCancel: CONFIG.passiveMarketMaking.maxAdverseMoveToCancel ?? 0.006,
+      minQuotePrice: CONFIG.passiveMarketMaking.minQuotePrice ?? 0.15,
+      maxQuotePrice: CONFIG.passiveMarketMaking.maxQuotePrice ?? 0.85,
+      minOrderShares: CONFIG.passiveMarketMaking.minOrderShares ?? 1,
+      minOrderUsd: CONFIG.passiveMarketMaking.minOrderUsd ?? 1.05,
       amount: () =>
         calculateDynamicTradeAmount(
           financialState.availableCash ?? state.usdcBalance,
@@ -1674,32 +1682,29 @@ async function setupMarketMaking(sdk: PolymarketSDK) {
           `🔄 [MERGE] ${event.slug} | ${event.matchedShares.toFixed(4)} pares | Custo: $${actualPairCost.toFixed(4)} -> Payout: $${event.payoutUsd.toFixed(4)} | PnL: $${netProfit.toFixed(4)}`
         );
 
-        // Limpa posições emparelhadas de realPositions e liveMarketPrices em DRY_RUN e LIVE
-        for (const [key, pos] of realPositions.entries()) {
-          const sameMarket =
-            key === yesKey ||
-            key === noKey ||
-            (pos as any)?.marketSlug === event.slug ||
-            key.startsWith(`${event.slug}-`);
-          const isPassive =
-            key.includes('PassiveMM') ||
-            String((pos as any)?.traderAddress ?? '').startsWith('PassiveMM');
+        if (event.isDryRun) {
+          for (const [key, pos] of realPositions.entries()) {
+            const sameMarket =
+              key === yesKey ||
+              key === noKey ||
+              (pos as any)?.marketSlug === event.slug ||
+              key.startsWith(`${event.slug}-`);
+            const isPassive =
+              key.includes('PassiveMM') ||
+              String((pos as any)?.traderAddress ?? '').startsWith('PassiveMM');
 
-          if (sameMarket && (key === yesKey || key === noKey || isPassive)) {
-            const currentSize = Number((pos as any)?.size ?? event.matchedShares);
-            const remaining = Number((currentSize - event.matchedShares).toFixed(4));
-            if (remaining <= 0.001) {
-              realPositions.delete(key);
-              if (typeof liveMarketPrices !== 'undefined' && liveMarketPrices instanceof Map) {
+            if (sameMarket && (key === yesKey || key === noKey || isPassive)) {
+              const currentSize = Number((pos as any)?.size ?? event.matchedShares);
+              const remaining = Number((currentSize - event.matchedShares).toFixed(4));
+              if (remaining <= 0.001) {
+                realPositions.delete(key);
                 liveMarketPrices.delete(key);
+              } else {
+                realPositions.set(key, { ...pos, size: remaining });
               }
-            } else {
-              realPositions.set(key, { ...pos, size: remaining });
             }
           }
-        }
 
-        if (event.isDryRun) {
           financialState.committedCapital = Math.max(
             0,
             Number(((financialState.committedCapital || 0) - actualPairCost).toFixed(4))
@@ -1709,8 +1714,6 @@ async function setupMarketMaking(sdk: PolymarketSDK) {
           );
 
           recordTrade(netProfit, strategyOf({ traderAddress: 'PassiveMM-MERGE' } as any));
-        } else if (event.conditionId) {
-          setupPortfolioManager(sdk);
         }
 
         updateDashboard();
@@ -1826,7 +1829,7 @@ async function setupPortfolioManager(sdk: PolymarketSDK) {
         const endDate = parseEndDate(p.endDate, marketSlug);
 
         if (size > 0 && posKey && marketSlug) {
-          
+
           realPositions.set(posKey, {
             marketSlug,
             outcome: p.outcome,
