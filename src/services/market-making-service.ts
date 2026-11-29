@@ -848,14 +848,19 @@ export class PassiveQuotingEngine {
         const combinedPrice = yesPrice + noPrice;
         if (combinedPrice <= 0 || combinedPrice >= 1) continue;
 
-        const maxSharesByBudget = (orderSizeUsd * 2) / combinedPrice;
-        const remainingYesCap = Math.max(0, maxInventoryUsdPerSide - inv.yesCostUsd) / yesPrice;
-        const remainingNoCap = Math.max(0, maxInventoryUsdPerSide - inv.noCostUsd) / noPrice;
-        const targetShares = Number(
-          Math.min(maxSharesByBudget, remainingYesCap, remainingNoCap).toFixed(4)
+        const maxSharesByBudget = Math.floor(orderSizeUsd / combinedPrice);
+        const remainingYesCap = Math.floor(
+          Math.max(0, maxInventoryUsdPerSide - inv.yesCostUsd) / yesPrice
         );
+        const remainingNoCap = Math.floor(
+          Math.max(0, maxInventoryUsdPerSide - inv.noCostUsd) / noPrice
+        );
+        const targetShares = Math.min(maxSharesByBudget, remainingYesCap, remainingNoCap);
 
         if (targetShares < minOrderShares) continue;
+
+        const yesCostUsd = Number((targetShares * yesPrice).toFixed(4));
+        const noCostUsd = Number((targetShares * noPrice).toFixed(4));
 
         if (!hasOpenYes && !currentPositions?.has(`${market.slug}-Yes`)) {
           const placedYes = await this.placeQuoteOrder({
@@ -874,6 +879,9 @@ export class PassiveQuotingEngine {
         }
 
         if (!hasOpenNo && !currentPositions?.has(`${market.slug}-No`)) {
+          const availableAfterYes = Math.max(0, orderSizeUsd - (hasOpenYes ? 0 : yesCostUsd));
+          if (noCostUsd > availableAfterYes) continue;
+
           const placedNo = await this.placeQuoteOrder({
             slug: market.slug,
             conditionId: market.conditionId,
