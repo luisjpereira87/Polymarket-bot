@@ -1483,6 +1483,10 @@ export class PassiveQuotingEngine {
 
         if (Array.isArray(openOrders)) {
           console.log('PASSIVE_MM', `🔎 Encontradas ${openOrders.length} ordem(ns) aberta(s) na CLOB.`);
+          const rehydratedFilledOrders = Array.from(this.orders.values()).filter(
+            (o) => o.status === 'FILLED'
+          );
+
           for (const remote of openOrders as any[]) {
             const extId = String(remote?.id ?? remote?.orderId ?? remote?.order_id ?? '');
             if (!extId) continue;
@@ -1498,34 +1502,41 @@ export class PassiveQuotingEngine {
             const matchedCandidate = Array.from(this.candidates.values()).find(
               (c) => c.yesTokenId === tokenId || c.noTokenId === tokenId
             );
-            const matchedFilledOrder = Array.from(this.orders.values()).find(
-              (o) =>
-                o.status === 'FILLED' &&
-                (o.slug === remote?.marketSlug || o.slug === remote?.slug)
-            );
-            const matchedFilledByToken = Array.from(this.orders.values()).find(
-              (o) =>
-                o.status === 'FILLED' &&
-                ((matchedCandidate?.yesTokenId && o.tokenId === matchedCandidate.noTokenId) ||
-                  (matchedCandidate?.noTokenId && o.tokenId === matchedCandidate.yesTokenId) ||
-                  (matchedFilledOrder && o.slug === matchedFilledOrder.slug))
-            );
+            const matchedFilledOrder =
+              rehydratedFilledOrders.find(
+                (o) =>
+                  (remote?.marketSlug && o.slug === remote.marketSlug) ||
+                  (remote?.slug && o.slug === remote.slug)
+              ) ??
+              rehydratedFilledOrders.find((o) => {
+                const sameCandidatePair =
+                  matchedCandidate &&
+                  ((matchedCandidate.yesTokenId === o.tokenId && matchedCandidate.noTokenId === tokenId) ||
+                    (matchedCandidate.noTokenId === o.tokenId && matchedCandidate.yesTokenId === tokenId));
+                const unmatchedFilledSlug = !Array.from(this.orders.values()).some(
+                  (other) => other.status === 'OPEN' && other.slug === o.slug
+                );
+                return Boolean(sameCandidatePair || unmatchedFilledSlug);
+              });
 
             const outcomeRaw = String(remote?.outcome ?? '').toLowerCase();
-            const isNo =
-              matchedCandidate?.noTokenId === tokenId ||
-              outcomeRaw === 'no' ||
-              outcomeRaw === 'down' ||
-              (matchedFilledOrder ? matchedFilledOrder.outcome === 'Yes' : false);
+            let outcome: 'Yes' | 'No';
+            if (matchedCandidate?.noTokenId === tokenId || outcomeRaw === 'no' || outcomeRaw === 'down') {
+              outcome = 'No';
+            } else if (matchedCandidate?.yesTokenId === tokenId || outcomeRaw === 'yes' || outcomeRaw === 'up') {
+              outcome = 'Yes';
+            } else if (matchedFilledOrder) {
+              outcome = matchedFilledOrder.outcome === 'Yes' ? 'No' : 'Yes';
+            } else {
+              outcome = 'Yes';
+            }
 
-            const outcome: 'Yes' | 'No' = isNo ? 'No' : 'Yes';
-            const side: 'BUY_YES' | 'BUY_NO' = isNo ? 'BUY_NO' : 'BUY_YES';
+            const side: 'BUY_YES' | 'BUY_NO' = outcome === 'No' ? 'BUY_NO' : 'BUY_YES';
             const slug = String(
               remote?.marketSlug ??
               remote?.slug ??
               matchedCandidate?.slug ??
               matchedFilledOrder?.slug ??
-              matchedFilledByToken?.slug ??
               tokenId
             );
             const price = Number(remote?.price ?? 0);
