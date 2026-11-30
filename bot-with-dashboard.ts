@@ -825,6 +825,38 @@ async function persistTradeExecution(record: Record<string, unknown>) {
   }
 }
 
+async function loadPersistedStrategies() {
+  const strategies = new Map<string, PositionStrategy>();
+  const validStrategies = new Set<PositionStrategy>([
+    'SMART_MONEY',
+    'DIRECT_TRADING',
+    'MARKET_MAKING',
+  ]);
+
+  try {
+    const content = await fs.readFile(TRADE_LOG_PATH, 'utf8');
+    const lines = content.split('\n').filter((line) => line.trim().length > 0);
+
+    for (const line of lines) {
+      try {
+        const entry = JSON.parse(line);
+        const strategy = entry?.strategy as PositionStrategy;
+        if (!validStrategies.has(strategy)) continue;
+
+        if (entry.posKey) strategies.set(String(entry.posKey), strategy);
+        if (entry.tokenId) strategies.set(String(entry.tokenId), strategy);
+        if (entry.marketSlug) strategies.set(`slug:${String(entry.marketSlug)}`, strategy);
+      } catch (parseErr) {
+        void parseErr;
+      }
+    }
+  } catch (readErr) {
+    void readErr;
+  }
+
+  return strategies;
+}
+
 function resolveTradeStrategy(trade: SmartMoneyTrade, isPassiveMm: boolean, marketSlug?: string): PositionStrategy {
   const raw = String((trade as any).strategy ?? '').toUpperCase();
   if (raw === 'MARKET_MAKING' || isPassiveMm) return 'MARKET_MAKING';
@@ -1838,6 +1870,7 @@ async function setupPortfolioManager(sdk: PolymarketSDK) {
 
   try {
     log('INFO', `[PortfolioManager] A obter posições iniciais para a carteira ${targetWalletAddress}...`);
+    const persistedStrategies = await loadPersistedStrategies();
 
     const fetchInitialPositions = async () => {
       return Promise.race([
@@ -1863,6 +1896,10 @@ async function setupPortfolioManager(sdk: PolymarketSDK) {
         const endDate = parseEndDate(p.endDate, marketSlug);
 
         if (size > 0 && posKey && marketSlug) {
+          const savedStrategy =
+            persistedStrategies.get(posKey) ??
+            (tokenId ? persistedStrategies.get(String(tokenId)) : undefined) ??
+            persistedStrategies.get(`slug:${marketSlug}`);
 
           realPositions.set(posKey, {
             marketSlug,
@@ -1875,7 +1912,7 @@ async function setupPortfolioManager(sdk: PolymarketSDK) {
             tokenId,
             endDate,
             isCrypto: isCryptoPosition(p.title, p.slug, p.eventSlug),
-            strategy: detectStrategy(p, positions)
+            strategy: savedStrategy ?? detectStrategy(p, positions),
           });
         }
       }
@@ -1897,6 +1934,7 @@ async function setupPortfolioManager(sdk: PolymarketSDK) {
     const cycleStartTime = Date.now();
 
     try {
+      const persistedStrategies = await loadPersistedStrategies();
       const fetchPositionsWithTimeout = async () => {
         return Promise.race([
           sdk.wallets.getWalletPositions(targetWalletAddress),
@@ -1959,6 +1997,11 @@ async function setupPortfolioManager(sdk: PolymarketSDK) {
         if (size > 0 && posKey && marketSlug && !isResolved) {
           activeKeysInThisRound.add(posKey);
 
+          const savedStrategy =
+            persistedStrategies.get(posKey) ??
+            (tokenId ? persistedStrategies.get(String(tokenId)) : undefined) ??
+            persistedStrategies.get(`slug:${marketSlug}`);
+
           if (realPositions.has(posKey)) {
             const existing = realPositions.get(posKey);
             if (existing) {
@@ -1967,7 +2010,7 @@ async function setupPortfolioManager(sdk: PolymarketSDK) {
               existing.tokenId = tokenId;
               existing.endDate = parseEndDate(p.endDate, marketSlug);
               existing.isCrypto = isCryptoPosition(p.title, p.slug, p.eventSlug);
-              existing.strategy = detectStrategy(p, enrichedPositions, existing.strategy);
+              existing.strategy = savedStrategy ?? existing.strategy ?? detectStrategy(p, enrichedPositions, existing.strategy);
               // 🛡️ NOTA: O timestamp NÃO é tocado aqui, preservando a idade real da posição para o Stop-Loss!
             }
           } else {
@@ -1982,7 +2025,7 @@ async function setupPortfolioManager(sdk: PolymarketSDK) {
               tokenId,
               endDate: parseEndDate(p.endDate, marketSlug),
               isCrypto: isCryptoPosition(p.title, p.slug, p.eventSlug),
-              strategy: detectStrategy(p, enrichedPositions)
+              strategy: savedStrategy ?? detectStrategy(p, positions),
             });
           }
         }
