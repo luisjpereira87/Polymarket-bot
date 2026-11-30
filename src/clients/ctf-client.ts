@@ -192,36 +192,21 @@ export class CTFClient {
 
 
   constructor(config: CTFConfig) {
-    const defaultUrls = [
-      config.rpcUrl,
-      'https://polygon-rpc.com',
-      'https://polygon-bor-rpc.publicnode.com',
-      'https://rpc-mainnet.maticvigil.com'
-    ];
+   const chainId = config.chainId || 137;
+    const network = { name: 'matic', chainId };
 
-    // Remove duplicados caso o config.rpcUrl coincida com algum da lista
-    const uniqueUrls = Array.from(new Set(defaultUrls));
+    const rpcUrl =
+      config.rpcUrl?.trim() ||
+      process.env.POLYGON_RPC?.trim() ||
+      'https://polygon-bor-rpc.publicnode.com';
 
-    const providers = uniqueUrls.map(url => new ethers.providers.JsonRpcProvider(url));
-
-    this.provider = new ethers.providers.FallbackProvider(
-      providers.map((p, index) => ({
-        provider: p,
-        priority: index + 1,
-        weight: 1,
-        stallTimeout: 2000,
-      })),
-      1 // Quorum de 1 (basta 1 RPC responder com sucesso)
-    );
+    this.provider = new ethers.providers.JsonRpcProvider(rpcUrl, network);
     this.wallet = new Wallet(config.privateKey, this.provider);
     this.ctfContract = new Contract(CTF_CONTRACT, CTF_ABI, this.wallet);
     this.usdcContract = new Contract(USDC_CONTRACT, ERC20_ABI, this.wallet);
     this.gasPriceMultiplier = config.gasPriceMultiplier || 1.2;
     this.confirmations = config.confirmations || 1;
     this.txTimeout = config.txTimeout || 60000;
-
-
-
 
   }
 

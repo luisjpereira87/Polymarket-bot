@@ -301,6 +301,22 @@ function updateDashboard() {
   dashboardEmitter.updateState(state);
 }
 
+function canTradePassiveMM(): boolean {
+  const now = Date.now();
+  if (state.permanentlyHalted) return false;
+
+  if (state.isPaused) {
+    if (now < state.pauseUntil) return false;
+    state.isPaused = false;
+    state.consecutiveLosses = 0;
+    state.pauseUntil = 0;
+    log('INFO', '✅ Bot retomou a execução após pausa por perdas consecutivas (contador resetado).');
+    updateDashboard();
+  }
+
+  return true;
+}
+
 function canTrade(isCryptoMarket: boolean = false): boolean {
   const now = Date.now();
 
@@ -1632,8 +1648,6 @@ async function setupDirectTrading(sdk: PolymarketSDK) {
 }
 
 async function setupMarketMaking(sdk: PolymarketSDK) {
-  let didSimulateTest = false;
-
   sdk.marketMaking.startScanner({
     intervalMs: CONFIG.passiveMarketMaking.scanIntervalMs ?? 2 * 60 * 1000,
     minSpread: CONFIG.passiveMarketMaking.minSpread ?? 0.02,
@@ -1645,14 +1659,6 @@ async function setupMarketMaking(sdk: PolymarketSDK) {
     topN: CONFIG.passiveMarketMaking.topN ?? 10,
     onCandidatesUpdated: (candidates) => {
       sdk.passiveQuotingEngine.updateCandidates(candidates);
-
-      // Dispara 1 simulação completa no arranque em DRY_RUN para validar todo o fluxo
-      /** 
-      if (CONFIG.dryRun && !didSimulateTest && candidates.length > 0) {
-        didSimulateTest = true;
-        void sdk.passiveQuotingEngine.simulateCompletePair();
-      }
-      **/
     },
   });
 
@@ -1668,7 +1674,7 @@ async function setupMarketMaking(sdk: PolymarketSDK) {
       maxAdverseMoveToCancel: CONFIG.passiveMarketMaking.maxAdverseMoveToCancel ?? 0.006,
       minQuotePrice: CONFIG.passiveMarketMaking.minQuotePrice ?? 0.15,
       maxQuotePrice: CONFIG.passiveMarketMaking.maxQuotePrice ?? 0.85,
-      minOrderShares: CONFIG.passiveMarketMaking.minOrderShares ?? 1,
+      minOrderShares: Math.max(5, CONFIG.passiveMarketMaking.minOrderShares ?? 5),
       minOrderUsd: CONFIG.passiveMarketMaking.minOrderUsd ?? 1.05,
       amount: () =>
         calculateDynamicTradeAmount(
@@ -1676,7 +1682,7 @@ async function setupMarketMaking(sdk: PolymarketSDK) {
           state.consecutiveLosses,
           CONFIG.passiveMarketMaking
         ),
-      isCanTrade: () => canTrade(true),
+      isCanTrade: () => canTradePassiveMM(),
       positions: () => realPositions,
       availableCash: () => financialState.availableCash ?? 0,
       onReserveCash: (amountUsd) => {
@@ -1768,6 +1774,29 @@ async function setupMarketMaking(sdk: PolymarketSDK) {
               );
               updateDashboard();
               return;
+            }
+
+            for (const [key, pos] of realPositions.entries()) {
+              const sameMarket =
+                key === yesKey ||
+                key === noKey ||
+                (pos as any)?.marketSlug === event.slug ||
+                key.startsWith(`${event.slug}-`);
+              const isPassive =
+                key.includes('PassiveMM') ||
+                String((pos as any)?.traderAddress ?? '').startsWith('PassiveMM') ||
+                (pos as any)?.strategy === 'MARKET_MAKING';
+
+              if (sameMarket && (key === yesKey || key === noKey || isPassive)) {
+                const currentSize = Number((pos as any)?.size ?? event.matchedShares);
+                const remaining = Number((currentSize - event.matchedShares).toFixed(4));
+                if (remaining <= 0.001) {
+                  realPositions.delete(key);
+                  liveMarketPrices.delete(key);
+                } else {
+                  realPositions.set(key, { ...pos, size: remaining });
+                }
+              }
             }
 
             state.merges = (state.merges ?? 0) + 1;
@@ -2247,39 +2276,17 @@ async function main() {
   await setupSmartMoney(sdk);
   await setupArbitrage(sdk);
   await setupDipArb(sdk);
-
+  await setupDirectTrading(sdk);
+  await setupPortfolioManager(sdk);
+  
   await setupPriceMonitor(sdk);
   await setupMarketMaking(sdk);
-  //await startExpirationWatchdog(sdk);
 
   // 2. Atualiza a lista de carteiras do Smart Money automaticamente a cada 2 horas
   const TWO_HOURS_MS = 2 * 60 * 60 * 1000;
   const TEN_MINUTES = 5 * 60 * 1000
   const THIRTY_MINUTES = 30 * 60 * 1000
 
-  /**
-  setInterval(async () => {
-    log('INFO', '⏰ A verificar rotação de carteiras de Smart Money...');
-
-    if (autoCopyTradingSubscription) {
-      if (realPositions.size > 0) {
-        log('INFO', `⚠️ Existem ${realPositions.size} posições ativas. A adiar rotação de carteiras para evitar conflito...`);
-        return; // Ou podes optar por rodar na mesma, dependendo da tua arquitetura de posições
-      }
-
-      log('INFO', '🔄 A fechar subscrição antiga...');
-      autoCopyTradingSubscription.stop();
-      autoCopyTradingSubscription = null;
-      await new Promise(r => setTimeout(r, 4000)); // Pausa para fecho limpo do WS
-    }
-
-    // Carrega as novas carteiras e reinicia a escuta
-    await initializeSmartMoney(sdk);
-    log('INFO', '✅ Rotação de Smart Money concluída com sucesso.');
-
-  }, TWO_HOURS_MS);
-
-  **/
   setInterval(async () => {
     log('INFO', '⏰ A verificar rotação de carteiras de Smart Money...');
 
@@ -2288,27 +2295,10 @@ async function main() {
 
   }, TWO_HOURS_MS);
 
-
-
-
-  // 2. Re-verificação de Arbitragem (A cada 10 minutos)
-  /** 
-  setInterval(async () => {
-    try {
-      if (CONFIG.arbitrage.enabled) {
-        await setupArbitrage(sdk);
-      }
-    } catch (err: any) {
-      log('WARN', `❌ Erro na reciclagem de Arbitragem: ${err.message}`);
-    }
-  }, 10 * 60 * 1000);
-  **/
   setInterval(() => {
     updateDashboard();
   }, 5000);
 
-  await setupDirectTrading(sdk);
-  await setupPortfolioManager(sdk);
 
   dashboardEmitter.on('command', async ({ command, payload }: { command: string; payload: any }) => {
     if (command === 'closePosition') {

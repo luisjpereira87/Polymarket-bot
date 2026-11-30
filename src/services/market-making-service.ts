@@ -108,6 +108,7 @@ export class PassiveMarketMakingService {
         totalFetched: markets.length,
         inactiveOrClosed: 0,
         crypto: 0,
+        sportsOrLive: 0,
         closingSoon: 0,
         closingTooFar: 0,
         lowLiquidity: 0,
@@ -130,7 +131,8 @@ export class PassiveMarketMakingService {
           continue;
         }
 
-        if (/^(wta|atp|itf|cs2|lol|dota2|nba|nhl|nfl|mlb)-/i.test(slug)) {
+        if (this.isSportsOrMatchMarket(slug, market.question, market.tags ?? [])) {
+          stats.sportsOrLive++;
           continue;
         }
 
@@ -302,6 +304,24 @@ export class PassiveMarketMakingService {
 
     return cryptoSlugPatterns.some((rx) => rx.test(s)) || /\bcrypto\b/.test(joinedTags) || /\bcrypto\b/.test(q);
   }
+
+  private isSportsOrMatchMarket(slug: string, question = '', tags: string[] = []): boolean {
+    const s = slug.toLowerCase();
+    const q = question.toLowerCase();
+    const joinedTags = tags.join(' ').toLowerCase();
+
+    if (
+      /^(wta|atp|itf|cs2|lol|dota2|nba|nhl|nfl|mlb|fiba|ucl|uel|epl|laliga|seriea|bundesliga|ligue1|ufc|boxing|cricket|rugby|f1|motogp|crint)-/i.test(s)
+    ) {
+      return true;
+    }
+
+    if (/(^|-)vs(-|$)/i.test(s) || /\bvs\.?\b/i.test(q)) {
+      return true;
+    }
+
+    return /\b(sports?|basketball|football|soccer|tennis|esports?|cricket|rugby|mma|ufc|boxing)\b/.test(joinedTags);
+  }
 }
 
 export interface WsBookCacheEntry {
@@ -324,6 +344,7 @@ export interface PassiveQuotingConfig {
   maxQuotePrice?: number;
   minOrderShares?: number;
   minOrderUsd?: number;
+  maxCombinedPrice?: number;
   wsMarketUrl?: string;
   wsMaxStaleMs?: number;
   amount: () => number;
@@ -378,6 +399,9 @@ export interface DryRunQuoteOrder {
 
 export interface PassiveMarketInventory {
   slug: string;
+  conditionId?: string;
+  yesTokenId?: string;
+  noTokenId?: string;
   yesShares: number;
   noShares: number;
   yesCostUsd: number;
@@ -507,10 +531,6 @@ export class PassiveQuotingEngine {
     console.log('PASSIVE_MM', '🛑 Passive Quoting Engine parado.');
   }
 
-  /**
-   * Simula o preenchimento completo de um par (BUY_YES + BUY_NO) em DRY RUN
-   * para validar o fluxo de entrada, emparelhamento e fecho no bot/dashboard.
-   */
   public async simulateCompletePair(targetSlug?: string): Promise<void> {
     if (!(this.currentConfig?.dryRun ?? true)) {
       console.warn('PASSIVE_MM', '⚠️ simulateCompletePair só está disponível em DRY RUN.');
@@ -731,8 +751,9 @@ export class PassiveQuotingEngine {
       const maxOrphanAgeMs = config.maxOrphanAgeMs ?? 90_000;
       const minQuotePrice = config.minQuotePrice ?? 0.15;
       const maxQuotePrice = config.maxQuotePrice ?? 0.85;
-      const minOrderShares = config.minOrderShares ?? 1;
+      const minOrderShares = Math.max(5, config.minOrderShares ?? 5);
       const minOrderUsd = config.minOrderUsd ?? 1.05;
+      const maxCombinedPrice = config.maxCombinedPrice ?? 0.985;
       const orderSizeUsd = config.amount() || 5;
       const isDryRun = config.dryRun ?? true;
       const currentPositions = typeof config.positions === 'function' ? config.positions() : null;
@@ -797,7 +818,7 @@ export class PassiveQuotingEngine {
 
         const missingSide: 'BUY_YES' | 'BUY_NO' = diff > 0 ? 'BUY_NO' : 'BUY_YES';
         const missingOutcome: 'Yes' | 'No' = missingSide === 'BUY_YES' ? 'Yes' : 'No';
-        const missingShares = Number(Math.abs(diff).toFixed(4));
+        const missingShares = Math.floor(Math.abs(diff));
         if (missingShares < minOrderShares) continue;
 
         const hasOpenMissingLeg = Array.from(this.orders.values()).some(
@@ -806,10 +827,14 @@ export class PassiveQuotingEngine {
         if (hasOpenMissingLeg) continue;
 
         const market = this.candidates.get(inv.slug);
+        if (market?.conditionId) inv.conditionId = market.conditionId;
+        if (market?.yesTokenId) inv.yesTokenId = market.yesTokenId;
+        if (market?.noTokenId) inv.noTokenId = market.noTokenId;
+
         const tokenId =
           missingSide === 'BUY_YES'
-            ? market?.yesTokenId ?? this.findTokenIdFromHistory(inv.slug, 'Yes')
-            : market?.noTokenId ?? this.findTokenIdFromHistory(inv.slug, 'No');
+            ? inv.yesTokenId ?? market?.yesTokenId ?? this.findTokenIdFromHistory(inv.slug, 'Yes')
+            : inv.noTokenId ?? market?.noTokenId ?? this.findTokenIdFromHistory(inv.slug, 'No');
 
         if (!tokenId) continue;
 
@@ -824,22 +849,20 @@ export class PassiveQuotingEngine {
         const quotePrice = this.roundPrice(cachedAsk ?? fallbackAsk ?? 0);
         if (quotePrice <= 0.02 || quotePrice >= 0.98) continue;
 
-        const maxCombinedPrice = 0.985;
         let avgFilledPrice = 0;
-
         if (missingSide === 'BUY_NO' && inv.yesShares > 0) {
           avgFilledPrice = inv.yesCostUsd / inv.yesShares;
         } else if (missingSide === 'BUY_YES' && inv.noShares > 0) {
           avgFilledPrice = inv.noCostUsd / inv.noShares;
         }
 
-        if (avgFilledPrice > 0 && avgFilledPrice + quotePrice > maxCombinedPrice) {
+        if (avgFilledPrice > 0 && Number((avgFilledPrice + quotePrice).toFixed(4)) > maxCombinedPrice) {
           continue;
         }
 
         const placed = await this.placeQuoteOrder({
           slug: inv.slug,
-          conditionId: market?.conditionId,
+          conditionId: inv.conditionId ?? market?.conditionId,
           question: market?.question ?? inv.slug,
           endDate: market?.endDate ? new Date(market.endDate) : undefined,
           side: missingSide,
@@ -852,7 +875,7 @@ export class PassiveQuotingEngine {
         if (!placed) continue;
       }
 
-      // 3. Abrir novos pares apenas em candidatos elegíveis e com ambos os lados válidos
+      // 3. Abrir novos pares apenas em candidatos elegíveis sem inventário pendente
       const eligible = Array.from(this.candidates.values())
         .filter((c) => {
           const drift = Math.abs(c.midpoint - c.initialMidpoint);
@@ -862,6 +885,15 @@ export class PassiveQuotingEngine {
 
       for (const market of eligible) {
         const inv = this.getOrCreateInventory(market.slug);
+        if (market.conditionId) inv.conditionId = market.conditionId;
+        if (market.yesTokenId) inv.yesTokenId = market.yesTokenId;
+        if (market.noTokenId) inv.noTokenId = market.noTokenId;
+
+        // Nunca abrir novas ordens se já existem shares em inventário neste mercado
+        if (inv.yesShares > 1e-4 || inv.noShares > 1e-4) {
+          continue;
+        }
+
         const openOrders = Array.from(this.orders.values()).filter(
           (o) => o.slug === market.slug && o.status === 'OPEN'
         );
@@ -880,7 +912,6 @@ export class PassiveQuotingEngine {
           continue;
         }
 
-        const maxCombinedPrice = 0.985;
         const combinedPrice = Number((yesPrice + noPrice).toFixed(4));
         if (combinedPrice <= 0 || combinedPrice > maxCombinedPrice) {
           console.log(
@@ -901,22 +932,22 @@ export class PassiveQuotingEngine {
         const remainingNoCap = Math.floor(
           Math.max(0, maxInventoryUsdPerSide - inv.noCostUsd) / noPrice
         );
-        const targetShares = Math.max(
-          minOrderShares,
-          Math.min(maxSharesByBudget, remainingYesCap, remainingNoCap)
-        );
 
-        let sharesToUse = targetShares;
+        let sharesToUse = Math.min(maxSharesByBudget, remainingYesCap, remainingNoCap);
         if (needYes && !needNo) {
           const openNoOrder = openOrders.find((o) => o.side === 'BUY_NO');
           if (openNoOrder && openNoOrder.shares > 0) {
-            sharesToUse = Math.max(minOrderShares, Math.min(targetShares, openNoOrder.shares));
+            sharesToUse = Math.min(sharesToUse, Math.floor(openNoOrder.shares));
           }
         } else if (needNo && !needYes) {
           const openYesOrder = openOrders.find((o) => o.side === 'BUY_YES');
           if (openYesOrder && openYesOrder.shares > 0) {
-            sharesToUse = Math.max(minOrderShares, Math.min(targetShares, openYesOrder.shares));
+            sharesToUse = Math.min(sharesToUse, Math.floor(openYesOrder.shares));
           }
+        }
+
+        if (sharesToUse < minOrderShares) {
+          continue;
         }
 
         const yesCostUsd = Number((sharesToUse * yesPrice).toFixed(4));
@@ -999,8 +1030,9 @@ export class PassiveQuotingEngine {
   }
 
   private findTokenIdFromHistory(slug: string, outcome: 'Yes' | 'No'): string | undefined {
-    for (let i = this.orders.size; i >= 1; i--) {
-      const o = Array.from(this.orders.values())[i - 1];
+    const ordersArr = Array.from(this.orders.values());
+    for (let i = ordersArr.length - 1; i >= 0; i--) {
+      const o = ordersArr[i];
       if (o && o.slug === slug && o.outcome === outcome && o.tokenId) {
         return o.tokenId;
       }
@@ -1200,6 +1232,12 @@ export class PassiveQuotingEngine {
     order.sizeUsd = costUsd;
 
     const inv = this.getOrCreateInventory(order.slug);
+    if (order.conditionId ?? market?.conditionId) {
+      inv.conditionId = order.conditionId ?? market?.conditionId;
+    }
+    if (market?.yesTokenId) inv.yesTokenId = market.yesTokenId;
+    if (market?.noTokenId) inv.noTokenId = market.noTokenId;
+
     if (order.side === 'BUY_YES') {
       inv.yesShares = Number((inv.yesShares + shares).toFixed(4));
       inv.yesCostUsd = Number((inv.yesCostUsd + costUsd).toFixed(4));
@@ -1220,17 +1258,25 @@ export class PassiveQuotingEngine {
 
       inv.yesShares = Number((inv.yesShares - matchedShares).toFixed(4));
       inv.noShares = Number((inv.noShares - matchedShares).toFixed(4));
-      inv.yesCostUsd = Math.max(0, Number((inv.yesCostUsd - matchedShares * avgYesPrice).toFixed(4)));
-      inv.noCostUsd = Math.max(0, Number((inv.noCostUsd - matchedShares * avgNoPrice).toFixed(4)));
+      inv.yesCostUsd =
+        inv.yesShares <= 1e-4
+          ? 0
+          : Math.max(0, Number((inv.yesCostUsd - matchedShares * avgYesPrice).toFixed(4)));
+      inv.noCostUsd =
+        inv.noShares <= 1e-4
+          ? 0
+          : Math.max(0, Number((inv.noCostUsd - matchedShares * avgNoPrice).toFixed(4)));
       inv.completedPairs = Number((inv.completedPairs + matchedShares).toFixed(4));
       inv.realizedPairPnlUsd = Number((inv.realizedPairPnlUsd + pairPnl).toFixed(4));
 
       mergeEvent = {
         slug: order.slug,
-        conditionId: order.conditionId ?? market?.conditionId,
+        conditionId: order.conditionId ?? market?.conditionId ?? inv.conditionId,
         question: order.question ?? market?.question,
-        yesTokenId: market?.yesTokenId,
-        noTokenId: market?.noTokenId,
+        yesTokenId:
+          market?.yesTokenId ?? inv.yesTokenId ?? this.findTokenIdFromHistory(order.slug, 'Yes'),
+        noTokenId:
+          market?.noTokenId ?? inv.noTokenId ?? this.findTokenIdFromHistory(order.slug, 'No'),
         matchedShares,
         avgYesPrice: Number(avgYesPrice.toFixed(4)),
         avgNoPrice: Number(avgNoPrice.toFixed(4)),
@@ -1285,8 +1331,12 @@ export class PassiveQuotingEngine {
   private getOrCreateInventory(slug: string): PassiveMarketInventory {
     let inv = this.inventories.get(slug);
     if (!inv) {
+      const candidate = this.candidates.get(slug);
       inv = {
         slug,
+        conditionId: candidate?.conditionId,
+        yesTokenId: candidate?.yesTokenId,
+        noTokenId: candidate?.noTokenId,
         yesShares: 0,
         noShares: 0,
         yesCostUsd: 0,
@@ -1321,8 +1371,27 @@ export class PassiveQuotingEngine {
 
       if (openIdsSet && openIdsSet.has(extOrderId)) {
         const remoteOpen = openOrdersFromApi!.find((o) => o.id === extOrderId);
-        if (remoteOpen && remoteOpen.filledSize > 0 && remoteOpen.remainingSize <= 1e-6) {
-          await this.finalizeLiveFill(order, remoteOpen.filledSize);
+        if (remoteOpen && remoteOpen.filledSize > 0) {
+          if (remoteOpen.remainingSize <= 1e-6) {
+            await this.finalizeLiveFill(order, remoteOpen.filledSize);
+          } else {
+            const prevFilled = (order as any).partialFilledShares ?? 0;
+            const deltaFilled = Number((remoteOpen.filledSize - prevFilled).toFixed(4));
+            if (deltaFilled > 1e-4) {
+              (order as any).partialFilledShares = remoteOpen.filledSize;
+              order.shares = Number(Math.max(0, remoteOpen.remainingSize).toFixed(4));
+              order.sizeUsd = Number((order.shares * order.price).toFixed(4));
+              const inv = this.getOrCreateInventory(order.slug);
+              const deltaCost = Number((deltaFilled * order.price).toFixed(4));
+              if (order.side === 'BUY_YES') {
+                inv.yesShares = Number((inv.yesShares + deltaFilled).toFixed(4));
+                inv.yesCostUsd = Number((inv.yesCostUsd + deltaCost).toFixed(4));
+              } else {
+                inv.noShares = Number((inv.noShares + deltaFilled).toFixed(4));
+                inv.noCostUsd = Number((inv.noCostUsd + deltaCost).toFixed(4));
+              }
+            }
+          }
         }
         continue;
       }
@@ -1337,10 +1406,17 @@ export class PassiveQuotingEngine {
             st === 'FILLED' ||
             (remoteOrder.originalSize > 0 && remoteOrder.filledSize >= remoteOrder.originalSize - 1e-6)
           ) {
-            await this.finalizeLiveFill(
-              order,
-              remoteOrder.filledSize > 0 ? remoteOrder.filledSize : order.shares
-            );
+            const prevFilled = (order as any).partialFilledShares ?? 0;
+            const finalShares =
+              remoteOrder.filledSize > 0
+                ? Number(Math.max(0, remoteOrder.filledSize - prevFilled).toFixed(4))
+                : order.shares;
+            if (finalShares > 0) {
+              await this.finalizeLiveFill(order, finalShares);
+            } else {
+              order.status = 'FILLED';
+              order.filledAt = Date.now();
+            }
             continue;
           }
 
@@ -1447,6 +1523,7 @@ export class PassiveQuotingEngine {
 
   private async rehydrateExistingState(config: PassiveQuotingConfig): Promise<void> {
     const positionsMap = typeof config.positions === 'function' ? config.positions() : null;
+    const activeMmSlugs = new Set<string>();
 
     if (positionsMap && positionsMap.size > 0) {
       for (const [key, rawPos] of positionsMap.entries()) {
@@ -1470,6 +1547,7 @@ export class PassiveQuotingEngine {
         const side: 'BUY_YES' | 'BUY_NO' = isNo ? 'BUY_NO' : 'BUY_YES';
 
         if (!slug || shares <= 0) continue;
+        activeMmSlugs.add(slug);
 
         const alreadyFilled = Array.from(this.orders.values()).some(
           (o) => o.status === 'FILLED' && o.slug === slug && o.outcome === outcome
@@ -1506,6 +1584,22 @@ export class PassiveQuotingEngine {
           'PASSIVE_MM',
           `♻️ Rehidratada posição FILLED: ${slug} [${outcome} ${shares.toFixed(2)} @ $${avgPrice.toFixed(3)}]`
         );
+      }
+    }
+
+    // Limpa inventários em memória de posições já fechadas ou fundidas externamente
+    if (!(config.dryRun ?? true) && positionsMap !== null) {
+      for (const [slug, inv] of this.inventories.entries()) {
+        if ((inv.yesShares > 1e-4 || inv.noShares > 1e-4) && !activeMmSlugs.has(slug)) {
+          inv.yesShares = 0;
+          inv.noShares = 0;
+          inv.yesCostUsd = 0;
+          inv.noCostUsd = 0;
+          console.log(
+            'PASSIVE_MM',
+            `🧹 Inventário limpo para ${slug}: posição já não existe na carteira.`
+          );
+        }
       }
     }
 

@@ -985,42 +985,73 @@ export class TradingService {
       return { success: false, errorMsg: `Quantidade inválida para merge: ${amount}` };
     }
 
-    try {
-       this.ctf = new CTFClient({
-        privateKey: this.config.privateKey,
-        rpcUrl: process.env.POLYGON_RPC,
-        //chainId: this.config.chainId
-      });
+    const rpcCandidates = [
+      this.rpc,
+      process.env.POLYGON_RPC,
+      process.env.RPC_URL,
+      'https://polygon-bor-rpc.publicnode.com',
+      'https://polygon-rpc.com',
+    ].filter((u): u is string => Boolean(u && u.trim()));
 
-      const formattedAmount = amount.toFixed(4);
-      const check = await this.ctf.canMergeWithTokenIds(
-        conditionId,
-        { yesTokenId, noTokenId },
-        formattedAmount
-      );
-
-      if (!check.canMerge) {
-        return {
-          success: false,
-          errorMsg: check.reason || 'Saldo insuficiente de YES/NO para merge',
-        };
-      }
-
-      const res = await this.ctf.mergeByTokenIds(
-        conditionId,
-        { yesTokenId, noTokenId },
-        formattedAmount
-      );
-
-      return {
-        success: res.success,
-        txHash: res.txHash,
-      };
-    } catch (err) {
-      return {
-        success: false,
-        errorMsg: err instanceof Error ? err.message : String(err),
-      };
+    const chainId = Number(this.chainId || POLYGON_MAINNET);
+    const formattedAmount = amount.toFixed(4);
+    if (Number(formattedAmount) <= 0) {
+      return { success: false, errorMsg: `Quantidade demasiado pequena após arredondar: ${amount}` };
     }
+
+    let lastError = 'Erro desconhecido ao executar merge';
+
+    for (const rpcUrl of rpcCandidates) {
+      try {
+        const ctf = new CTFClient({
+          privateKey: this.config.privateKey,
+          rpcUrl,
+          chainId,
+        });
+        this.ctf = ctf;
+
+        const check = await ctf.canMergeWithTokenIds(
+          conditionId,
+          { yesTokenId, noTokenId },
+          formattedAmount
+        );
+
+        if (!check.canMerge) {
+          return {
+            success: false,
+            errorMsg: check.reason || 'Saldo insuficiente de YES/NO para merge',
+          };
+        }
+
+        const res = await ctf.mergeByTokenIds(
+          conditionId,
+          { yesTokenId, noTokenId },
+          formattedAmount
+        );
+
+        if (res.success) {
+          return {
+            success: true,
+            txHash: res.txHash,
+          };
+        }
+
+        lastError = 'mergeByTokenIds devolveu success=false';
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+        const isNetworkIssue =
+          /network|detect network|timeout|fetch failed|econnrefused|enotfound|502|503|504/i.test(
+            lastError
+          );
+        if (!isNetworkIssue) {
+          return { success: false, errorMsg: lastError };
+        }
+      }
+    }
+
+    return {
+      success: false,
+      errorMsg: lastError,
+    };
   }
 }
