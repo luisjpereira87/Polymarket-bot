@@ -82,11 +82,11 @@ let CONFIG = {
     maxSizePerTrade: 1.5,
 
     maxSlippage: 0.05,         // Subido de 0.03 para 0.05 (Evita rejeitar trades por ligeira variação de preço)
-    minTradeSize: 1.0,         // 🚨 CRÍTICO: Baixado de 10 para 1.0 (Não descarta ordens pequenas!)
+    minTradeSize: 5.0,         // 🚨 CRÍTICO: Baixado de 10 para 1.0 (Não descarta ordens pequenas!)
     maxTradeSize: 10.0,
     delay: 200,                // Reduzido de 500ms para 200ms de latência
     minWhaleOrderValueUSD: 500,
-    minTradeValueUSD: 1.0,
+    minTradeValueUSD: 5.0,
     customWallets: [
       '0xc2e7800b5af46e6093872b177b7a5e7f0563be51',
       '0x58c3f5d66c95d4c41b093fbdd2520e46b6c9de74',
@@ -144,7 +144,7 @@ let CONFIG = {
     minTradeSize: 1,
     maxTradeSize: 10,
     capitalPercentage: 0.05,
-    maxSizePerTrade: 1.5,
+    maxSizePerTrade: 5.5,
   },
 
   passiveMarketMaking: {
@@ -154,27 +154,27 @@ let CONFIG = {
 
     minSpread: 0.02,
     maxSpread: 0.12,
-    minLiquidity: 10000,
+    minLiquidity: 5000,
     minHoursToClose: 48,
     minPrice: 0.15,
     maxPrice: 0.85,
     minQuotePrice: 0.15,
-    maxQuotePrice: 0.55,
+    maxQuotePrice: 0.85,
     minOrderShares: 5,
     minOrderUsd: 1.05,
-    topN: 10,
+    topN: 25,
 
     maxActiveMarkets: 1,          // Começa com 1 mercado em LIVE
-    maxInventoryUsdPerSide: 3,
+    maxInventoryUsdPerSide: 5.0,
     minSeenCount: 3,
-    maxTotalDrift: 0.02,
+    maxTotalDrift: 0.04,
     maxAdverseMoveToCancel: 0.006,
 
-    minTradeValueUSD: 2.2,
-    minTradeSize: 2.2,            // Garante ~$1.10 por perna (YES e NO)
-    maxTradeSize: 5.0,
+    minTradeValueUSD: 5.0,
+    minTradeSize: 5.0,            // ~$4.40–$4.95 para 5 shares por perna
+    maxTradeSize: 5.5,
     capitalPercentage: 0.05,
-    maxSizePerTrade: 2.5,
+    maxSizePerTrade: 5.5,
   },
 
   dryRun: process.env.DRY_RUN !== 'false',
