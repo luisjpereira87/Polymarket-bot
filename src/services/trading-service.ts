@@ -27,6 +27,7 @@ import { createWalletClient } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { polygon } from 'viem/chains';
 import { http } from 'viem/tempo';
+import { CTFClient } from '../clients/ctf-client.js';
 import { ErrorCode, PolymarketError } from '../core/errors.js';
 import { ApiType, RateLimiter } from '../core/rate-limiter.js';
 import type { Side } from '../core/types.js';
@@ -71,8 +72,11 @@ export interface ApiCredentials {
 }
 
 export interface TradingServiceConfig {
+
   /** Private key for signing */
   privateKey: string;
+  /** RPC URL for CTF operations */
+  rpcUrl?: string;
   /** Chain ID (default: Polygon mainnet 137) */
   chainId?: number;
   /** Pre-generated API credentials (optional) */
@@ -182,6 +186,8 @@ export class TradingService {
   private negRiskCache: Map<string, boolean> = new Map();
   private privateKey: string;
   private funderAddress?: string;
+  private rpc?: string;
+  private ctf: CTFClient | null = null;
 
   constructor(
     private rateLimiter: RateLimiter,
@@ -193,6 +199,7 @@ export class TradingService {
     this.credentials = config.credentials || null;
     this.privateKey = config.privateKey
     this.funderAddress = config.funderAddress
+    this.rpc = config.rpcUrl
   }
 
   // ============================================================================
@@ -956,6 +963,63 @@ export class TradingService {
         success: false,
         orderId,
         errorMsg: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  async mergePassivePair(params: {
+    conditionId?: string;
+    yesTokenId?: string;
+    noTokenId?: string;
+    amount: number;
+  }): Promise<{ success: boolean; txHash?: string; errorMsg?: string }> {
+    const { conditionId, yesTokenId, noTokenId, amount } = params;
+
+    if (!conditionId) {
+      return { success: false, errorMsg: 'conditionId em falta para executar merge on-chain' };
+    }
+    if (!yesTokenId || !noTokenId) {
+      return { success: false, errorMsg: 'yesTokenId ou noTokenId em falta para mergeByTokenIds' };
+    }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return { success: false, errorMsg: `Quantidade inválida para merge: ${amount}` };
+    }
+
+    try {
+       this.ctf = new CTFClient({
+        privateKey: this.config.privateKey,
+        rpcUrl: this.config.rpcUrl,
+        //chainId: this.config.chainId
+      });
+
+      const formattedAmount = amount.toFixed(4);
+      const check = await this.ctf.canMergeWithTokenIds(
+        conditionId,
+        { yesTokenId, noTokenId },
+        formattedAmount
+      );
+
+      if (!check.canMerge) {
+        return {
+          success: false,
+          errorMsg: check.reason || 'Saldo insuficiente de YES/NO para merge',
+        };
+      }
+
+      const res = await this.ctf.mergeByTokenIds(
+        conditionId,
+        { yesTokenId, noTokenId },
+        formattedAmount
+      );
+
+      return {
+        success: res.success,
+        txHash: res.txHash,
+      };
+    } catch (err) {
+      return {
+        success: false,
+        errorMsg: err instanceof Error ? err.message : String(err),
       };
     }
   }

@@ -1714,6 +1714,40 @@ async function setupMarketMaking(sdk: PolymarketSDK) {
           );
 
           recordTrade(netProfit, strategyOf({ traderAddress: 'PassiveMM-MERGE' } as any));
+        } else {
+          try {
+            if (typeof (sdk.tradingService as any)?.mergePassivePair !== 'function') {
+              log('WARN', `⚠️ [LIVE MERGE] tradingService.mergePassivePair não disponível para ${event.slug}.`);
+              updateDashboard();
+              return;
+            }
+
+            const mergeRes = await (sdk.tradingService as any).mergePassivePair({
+              conditionId: event.conditionId,
+              yesTokenId: event.yesTokenId,
+              noTokenId: event.noTokenId,
+              amount: event.matchedShares,
+            });
+
+            if (!mergeRes?.success) {
+              log(
+                'WARN',
+                `❌ [LIVE MERGE] Falhou em ${event.slug}: ${mergeRes?.errorMsg ?? 'erro desconhecido'}`
+              );
+              updateDashboard();
+              return;
+            }
+
+            state.merges = (state.merges ?? 0) + 1;
+            log(
+              'TRADE',
+              `✅ [LIVE MERGE CONFIRMADO] ${event.slug} | TX: ${mergeRes.txHash ?? 'N/A'} | PnL: $${netProfit.toFixed(4)}`
+            );
+            recordTrade(netProfit, strategyOf({ traderAddress: 'PassiveMM-MERGE' } as any));
+            await updateBalances(sdk);
+          } catch (err: any) {
+            log('WARN', `❌ [LIVE MERGE] Erro inesperado em ${event.slug}: ${err?.message ?? err}`);
+          }
         }
 
         updateDashboard();
