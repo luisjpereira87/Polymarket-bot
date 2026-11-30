@@ -988,7 +988,7 @@ export class TradingService {
     try {
        this.ctf = new CTFClient({
         privateKey: this.config.privateKey,
-        rpcUrl: this.config.rpcUrl,
+        rpcUrl: process.env.POLYGON_RPC,
         //chainId: this.config.chainId
       });
 

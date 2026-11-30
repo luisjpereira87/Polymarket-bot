@@ -824,6 +824,19 @@ export class PassiveQuotingEngine {
         const quotePrice = this.roundPrice(cachedAsk ?? fallbackAsk ?? 0);
         if (quotePrice <= 0.02 || quotePrice >= 0.98) continue;
 
+        const maxCombinedPrice = 0.985;
+        let avgFilledPrice = 0;
+
+        if (missingSide === 'BUY_NO' && inv.yesShares > 0) {
+          avgFilledPrice = inv.yesCostUsd / inv.yesShares;
+        } else if (missingSide === 'BUY_YES' && inv.noShares > 0) {
+          avgFilledPrice = inv.noCostUsd / inv.noShares;
+        }
+
+        if (avgFilledPrice > 0 && avgFilledPrice + quotePrice > maxCombinedPrice) {
+          continue;
+        }
+
         const placed = await this.placeQuoteOrder({
           slug: inv.slug,
           conditionId: market?.conditionId,
@@ -867,8 +880,19 @@ export class PassiveQuotingEngine {
           continue;
         }
 
-        const combinedPrice = yesPrice + noPrice;
-        if (combinedPrice <= 0 || combinedPrice >= 1) continue;
+        const maxCombinedPrice = 0.985;
+        const combinedPrice = Number((yesPrice + noPrice).toFixed(4));
+        if (combinedPrice <= 0 || combinedPrice > maxCombinedPrice) {
+          console.log(
+            'PASSIVE_MM',
+            `⚠️ Par ignorado em ${market.slug}: combinedPrice $${combinedPrice.toFixed(3)} > $${maxCombinedPrice.toFixed(3)} (YES $${yesPrice.toFixed(3)} + NO $${noPrice.toFixed(3)}).`
+          );
+          continue;
+        }
+
+        const needYes = !hasOpenYes && !currentPositions?.has(`${market.slug}-Yes`);
+        const needNo = !hasOpenNo && !currentPositions?.has(`${market.slug}-No`);
+        if (!needYes && !needNo) continue;
 
         const maxSharesByBudget = Math.floor(orderSizeUsd / combinedPrice);
         const remainingYesCap = Math.floor(
@@ -882,27 +906,46 @@ export class PassiveQuotingEngine {
           Math.min(maxSharesByBudget, remainingYesCap, remainingNoCap)
         );
 
-        const yesCostUsd = Number((targetShares * yesPrice).toFixed(4));
-        const noCostUsd = Number((targetShares * noPrice).toFixed(4));
-
-        if (!isDryRun && (yesCostUsd < minOrderUsd || noCostUsd < minOrderUsd)) {
-          console.log(
-            'PASSIVE_MM',
-            `⚠️ [LIVE] Par ignorado em ${market.slug}: BUY_YES ($${yesCostUsd.toFixed(2)}) ou BUY_NO ($${noCostUsd.toFixed(2)}) abaixo do mínimo $${minOrderUsd.toFixed(2)}.`
-          );
-          continue;
+        let sharesToUse = targetShares;
+        if (needYes && !needNo) {
+          const openNoOrder = openOrders.find((o) => o.side === 'BUY_NO');
+          if (openNoOrder && openNoOrder.shares > 0) {
+            sharesToUse = Math.max(minOrderShares, Math.min(targetShares, openNoOrder.shares));
+          }
+        } else if (needNo && !needYes) {
+          const openYesOrder = openOrders.find((o) => o.side === 'BUY_YES');
+          if (openYesOrder && openYesOrder.shares > 0) {
+            sharesToUse = Math.max(minOrderShares, Math.min(targetShares, openYesOrder.shares));
+          }
         }
 
-        if (isDryRun && this.currentConfig?.availableCash) {
-          const cash = this.currentConfig.availableCash();
-          if (cash < yesCostUsd + noCostUsd) {
+        const yesCostUsd = Number((sharesToUse * yesPrice).toFixed(4));
+        const noCostUsd = Number((sharesToUse * noPrice).toFixed(4));
+
+        if (!isDryRun) {
+          if (needYes && yesCostUsd < minOrderUsd) {
+            console.log(
+              'PASSIVE_MM',
+              `⚠️ [LIVE] BUY_YES ignorada em ${market.slug}: $${yesCostUsd.toFixed(2)} abaixo do mínimo $${minOrderUsd.toFixed(2)}.`
+            );
+            continue;
+          }
+          if (needNo && noCostUsd < minOrderUsd) {
+            console.log(
+              'PASSIVE_MM',
+              `⚠️ [LIVE] BUY_NO ignorada em ${market.slug}: $${noCostUsd.toFixed(2)} abaixo do mínimo $${minOrderUsd.toFixed(2)}.`
+            );
             continue;
           }
         }
 
-        const needYes = !hasOpenYes && !currentPositions?.has(`${market.slug}-Yes`);
-        const needNo = !hasOpenNo && !currentPositions?.has(`${market.slug}-No`);
-        if (!needYes && !needNo) continue;
+        const requiredCash = (needYes ? yesCostUsd : 0) + (needNo ? noCostUsd : 0);
+        if (isDryRun && this.currentConfig?.availableCash) {
+          const cash = this.currentConfig.availableCash();
+          if (cash < requiredCash) {
+            continue;
+          }
+        }
 
         let placedYes: DryRunQuoteOrder | null = null;
         if (needYes) {
@@ -915,7 +958,7 @@ export class PassiveQuotingEngine {
             outcome: 'Yes',
             tokenId: market.yesTokenId!,
             price: yesPrice,
-            shares: targetShares,
+            shares: sharesToUse,
             isDryRun,
           });
           if (!placedYes) continue;
@@ -931,7 +974,7 @@ export class PassiveQuotingEngine {
             outcome: 'No',
             tokenId: market.noTokenId!,
             price: noPrice,
-            shares: targetShares,
+            shares: sharesToUse,
             isDryRun,
           });
 
