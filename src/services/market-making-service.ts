@@ -403,6 +403,7 @@ export class PassiveQuotingEngine {
   private currentConfig: PassiveQuotingConfig | null = null;
   private currentCallbacks: PassiveQuotingCallbacks = {};
   private wsEventsCount = 0;
+  private hasRehydratedOpenOrders = false;
 
   constructor(
     private readonly orderbookService?: {
@@ -480,6 +481,7 @@ export class PassiveQuotingEngine {
       `🚀 A iniciar Passive Quoting Engine (${config.dryRun ? 'DRY RUN' : 'LIVE'}) | Intervalo: ${Math.round(intervalMs / 1000)}s`
     );
 
+    await this.rehydrateExistingState(config);
     await this.executeTick(config, callbacks);
 
     this.timer = setInterval(() => {
@@ -718,6 +720,7 @@ export class PassiveQuotingEngine {
     this.isTicking = true;
 
     try {
+      await this.rehydrateExistingState(config);
       if (config.isCanTrade && !config.isCanTrade()) return;
 
       const maxActiveMarkets = config.maxActiveMarkets ?? 2;
@@ -984,7 +987,11 @@ export class PassiveQuotingEngine {
       }
     }
 
-    return order.side === 'BUY_YES' ? market.bestAsk : this.roundPrice(1 - market.bestBid);
+    if (order.side === 'BUY_YES') {
+      return market?.bestAsk ?? null;
+    }
+
+    return market?.bestBid !== undefined ? this.roundPrice(1 - market.bestBid) : null;
   }
 
   private orderSideLabel(side: 'BUY_YES' | 'BUY_NO'): string {
@@ -1412,11 +1419,19 @@ export class PassiveQuotingEngine {
         const shares = Number(pos?.size ?? 0);
         const avgPrice = Number(pos?.avgEntryPrice ?? pos?.avgPrice ?? 0);
         const outcomeRaw = String(pos?.outcome ?? '').toLowerCase();
-        const isNo = outcomeRaw === 'no' || outcomeRaw === 'down' || String(key).toLowerCase().endsWith('-no');
+        const isNo =
+          outcomeRaw === 'no' ||
+          outcomeRaw === 'down' ||
+          String(key).toLowerCase().endsWith('-no');
         const outcome: 'Yes' | 'No' = isNo ? 'No' : 'Yes';
         const side: 'BUY_YES' | 'BUY_NO' = isNo ? 'BUY_NO' : 'BUY_YES';
 
         if (!slug || shares <= 0) continue;
+
+        const alreadyFilled = Array.from(this.orders.values()).some(
+          (o) => o.status === 'FILLED' && o.slug === slug && o.outcome === outcome
+        );
+        if (alreadyFilled) continue;
 
         const inv = this.getOrCreateInventory(slug);
         const costUsd = Number((shares * avgPrice).toFixed(4));
@@ -1429,35 +1444,47 @@ export class PassiveQuotingEngine {
           inv.noCostUsd = Number((inv.noCostUsd + costUsd).toFixed(4));
         }
 
-        const existingFilled = Array.from(this.orders.values()).some(
-          (o) => o.status === 'FILLED' && o.slug === slug && o.outcome === outcome
-        );
+        const id = `pmm_rehydrated_${++this.orderSeq}`;
+        this.orders.set(id, {
+          id,
+          slug,
+          side,
+          outcome,
+          tokenId: String(pos?.tokenId ?? pos?.asset ?? ''),
+          price: avgPrice,
+          sizeUsd: costUsd,
+          shares,
+          createdAt: Number(pos?.timestamp ?? Date.now()),
+          filledAt: Number(pos?.timestamp ?? Date.now()),
+          status: 'FILLED',
+        });
 
-        if (!existingFilled) {
-          const id = `pmm_rehydrated_${++this.orderSeq}`;
-          this.orders.set(id, {
-            id,
-            slug,
-            side,
-            outcome,
-            tokenId: String(pos?.tokenId ?? pos?.asset ?? ''),
-            price: avgPrice,
-            sizeUsd: costUsd,
-            shares,
-            createdAt: Number(pos?.timestamp ?? Date.now()),
-            filledAt: Number(pos?.timestamp ?? Date.now()),
-            status: 'FILLED',
-          });
-        }
+        console.log(
+          'PASSIVE_MM',
+          `♻️ Rehidratada posição FILLED: ${slug} [${outcome} ${shares.toFixed(2)} @ $${avgPrice.toFixed(3)}]`
+        );
       }
     }
 
-    if (!(config.dryRun ?? true) && typeof this.tradingService?.getOpenOrders === 'function') {
+    if (!this.hasRehydratedOpenOrders && !(config.dryRun ?? true)) {
+      const getOpenFn =
+        (this.tradingService as any)?.getOpenOrders ??
+        (this.tradingService as any)?.getOrders;
+
+      if (typeof getOpenFn !== 'function') {
+        this.hasRehydratedOpenOrders = true;
+        console.warn('PASSIVE_MM', '⚠️ tradingService não expõe getOpenOrders/getOrders para rehidratar.');
+        return;
+      }
+
       try {
-        const openOrders = await this.tradingService.getOpenOrders();
+        const openOrders = await getOpenFn.call(this.tradingService);
+        this.hasRehydratedOpenOrders = true;
+
         if (Array.isArray(openOrders)) {
+          console.log('PASSIVE_MM', `🔎 Encontradas ${openOrders.length} ordem(ns) aberta(s) na CLOB.`);
           for (const remote of openOrders as any[]) {
-            const extId = String(remote?.id ?? remote?.orderId ?? '');
+            const extId = String(remote?.id ?? remote?.orderId ?? remote?.order_id ?? '');
             if (!extId) continue;
 
             const alreadyTracked = Array.from(this.orders.values()).some(
@@ -1465,17 +1492,50 @@ export class PassiveQuotingEngine {
             );
             if (alreadyTracked) continue;
 
-            const tokenId = String(remote?.asset_id ?? remote?.tokenId ?? remote?.token_id ?? '');
+            const tokenId = String(
+              remote?.asset_id ?? remote?.tokenId ?? remote?.token_id ?? remote?.asset ?? ''
+            );
             const matchedCandidate = Array.from(this.candidates.values()).find(
               (c) => c.yesTokenId === tokenId || c.noTokenId === tokenId
             );
-            const isNo = matchedCandidate?.noTokenId === tokenId || String(remote?.outcome ?? '').toLowerCase() === 'no';
+            const matchedFilledOrder = Array.from(this.orders.values()).find(
+              (o) =>
+                o.status === 'FILLED' &&
+                (o.slug === remote?.marketSlug || o.slug === remote?.slug)
+            );
+            const matchedFilledByToken = Array.from(this.orders.values()).find(
+              (o) =>
+                o.status === 'FILLED' &&
+                ((matchedCandidate?.yesTokenId && o.tokenId === matchedCandidate.noTokenId) ||
+                  (matchedCandidate?.noTokenId && o.tokenId === matchedCandidate.yesTokenId) ||
+                  (matchedFilledOrder && o.slug === matchedFilledOrder.slug))
+            );
+
+            const outcomeRaw = String(remote?.outcome ?? '').toLowerCase();
+            const isNo =
+              matchedCandidate?.noTokenId === tokenId ||
+              outcomeRaw === 'no' ||
+              outcomeRaw === 'down' ||
+              (matchedFilledOrder ? matchedFilledOrder.outcome === 'Yes' : false);
+
             const outcome: 'Yes' | 'No' = isNo ? 'No' : 'Yes';
             const side: 'BUY_YES' | 'BUY_NO' = isNo ? 'BUY_NO' : 'BUY_YES';
-            const slug = String(remote?.marketSlug ?? remote?.slug ?? matchedCandidate?.slug ?? tokenId);
+            const slug = String(
+              remote?.marketSlug ??
+              remote?.slug ??
+              matchedCandidate?.slug ??
+              matchedFilledOrder?.slug ??
+              matchedFilledByToken?.slug ??
+              tokenId
+            );
             const price = Number(remote?.price ?? 0);
             const shares = Number(
-              remote?.remainingSize ?? remote?.originalSize ?? remote?.size ?? 0
+              remote?.remainingSize ??
+              remote?.size_remaining ??
+              remote?.originalSize ??
+              remote?.original_size ??
+              remote?.size ??
+              0
             );
             const sizeUsd = Number((shares * price).toFixed(4));
             const id = `pmm_open_${++this.orderSeq}`;
@@ -1495,12 +1555,17 @@ export class PassiveQuotingEngine {
               createdAt: Date.now(),
               status: 'OPEN',
             });
+
+            console.log(
+              'PASSIVE_MM',
+              `♻️ Rehidratada ordem OPEN: ${slug} [${outcome} ${shares.toFixed(2)} @ $${price.toFixed(3)} | id: ${extId}]`
+            );
           }
         }
       } catch (err) {
         console.warn(
           'PASSIVE_MM',
-          `⚠️ Falha ao rehidratar ordens abertas no arranque: ${err instanceof Error ? err.message : String(err)}`
+          `⚠️ Falha ao rehidratar ordens abertas: ${err instanceof Error ? err.message : String(err)}`
         );
       }
     }
