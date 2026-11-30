@@ -1394,4 +1394,115 @@ export class PassiveQuotingEngine {
       `📈 Estado: ${openCount} abertas | ${filledCount} preenchidas | PnL pares fechado: $${totalRealizedPnl.toFixed(4)} | WS eventos: ${this.wsEventsCount}${openSuffix}${pendingSuffix}`
     );
   }
+
+  private async rehydrateExistingState(config: PassiveQuotingConfig): Promise<void> {
+    const positionsMap = typeof config.positions === 'function' ? config.positions() : null;
+
+    if (positionsMap && positionsMap.size > 0) {
+      for (const [key, rawPos] of positionsMap.entries()) {
+        const pos = rawPos as any;
+        const isMmPos =
+          pos?.strategy === 'MARKET_MAKING' ||
+          String(pos?.traderAddress ?? '').startsWith('PassiveMM-') ||
+          String(key).includes('PassiveMM');
+
+        if (!isMmPos) continue;
+
+        const slug = String(pos?.marketSlug ?? pos?.slug ?? '').trim();
+        const shares = Number(pos?.size ?? 0);
+        const avgPrice = Number(pos?.avgEntryPrice ?? pos?.avgPrice ?? 0);
+        const outcomeRaw = String(pos?.outcome ?? '').toLowerCase();
+        const isNo = outcomeRaw === 'no' || outcomeRaw === 'down' || String(key).toLowerCase().endsWith('-no');
+        const outcome: 'Yes' | 'No' = isNo ? 'No' : 'Yes';
+        const side: 'BUY_YES' | 'BUY_NO' = isNo ? 'BUY_NO' : 'BUY_YES';
+
+        if (!slug || shares <= 0) continue;
+
+        const inv = this.getOrCreateInventory(slug);
+        const costUsd = Number((shares * avgPrice).toFixed(4));
+
+        if (outcome === 'Yes') {
+          inv.yesShares = Number((inv.yesShares + shares).toFixed(4));
+          inv.yesCostUsd = Number((inv.yesCostUsd + costUsd).toFixed(4));
+        } else {
+          inv.noShares = Number((inv.noShares + shares).toFixed(4));
+          inv.noCostUsd = Number((inv.noCostUsd + costUsd).toFixed(4));
+        }
+
+        const existingFilled = Array.from(this.orders.values()).some(
+          (o) => o.status === 'FILLED' && o.slug === slug && o.outcome === outcome
+        );
+
+        if (!existingFilled) {
+          const id = `pmm_rehydrated_${++this.orderSeq}`;
+          this.orders.set(id, {
+            id,
+            slug,
+            side,
+            outcome,
+            tokenId: String(pos?.tokenId ?? pos?.asset ?? ''),
+            price: avgPrice,
+            sizeUsd: costUsd,
+            shares,
+            createdAt: Number(pos?.timestamp ?? Date.now()),
+            filledAt: Number(pos?.timestamp ?? Date.now()),
+            status: 'FILLED',
+          });
+        }
+      }
+    }
+
+    if (!(config.dryRun ?? true) && typeof this.tradingService?.getOpenOrders === 'function') {
+      try {
+        const openOrders = await this.tradingService.getOpenOrders();
+        if (Array.isArray(openOrders)) {
+          for (const remote of openOrders as any[]) {
+            const extId = String(remote?.id ?? remote?.orderId ?? '');
+            if (!extId) continue;
+
+            const alreadyTracked = Array.from(this.orders.values()).some(
+              (o) => o.orderId === extId || o.id === extId
+            );
+            if (alreadyTracked) continue;
+
+            const tokenId = String(remote?.asset_id ?? remote?.tokenId ?? remote?.token_id ?? '');
+            const matchedCandidate = Array.from(this.candidates.values()).find(
+              (c) => c.yesTokenId === tokenId || c.noTokenId === tokenId
+            );
+            const isNo = matchedCandidate?.noTokenId === tokenId || String(remote?.outcome ?? '').toLowerCase() === 'no';
+            const outcome: 'Yes' | 'No' = isNo ? 'No' : 'Yes';
+            const side: 'BUY_YES' | 'BUY_NO' = isNo ? 'BUY_NO' : 'BUY_YES';
+            const slug = String(remote?.marketSlug ?? remote?.slug ?? matchedCandidate?.slug ?? tokenId);
+            const price = Number(remote?.price ?? 0);
+            const shares = Number(
+              remote?.remainingSize ?? remote?.originalSize ?? remote?.size ?? 0
+            );
+            const sizeUsd = Number((shares * price).toFixed(4));
+            const id = `pmm_open_${++this.orderSeq}`;
+
+            this.orders.set(id, {
+              id,
+              orderId: extId,
+              slug,
+              conditionId: matchedCandidate?.conditionId,
+              question: matchedCandidate?.question,
+              side,
+              outcome,
+              tokenId,
+              price,
+              sizeUsd,
+              shares,
+              createdAt: Date.now(),
+              status: 'OPEN',
+            });
+          }
+        }
+      } catch (err) {
+        console.warn(
+          'PASSIVE_MM',
+          `⚠️ Falha ao rehidratar ordens abertas no arranque: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+  }
 }
