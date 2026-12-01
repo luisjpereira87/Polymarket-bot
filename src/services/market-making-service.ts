@@ -886,12 +886,27 @@ export class PassiveQuotingEngine {
       }
 
       // 3. Abrir novos pares apenas em candidatos elegíveis sem inventário pendente
-      const eligible = Array.from(this.candidates.values())
+      const activeSlugs = new Set<string>();
+      for (const o of this.orders.values()) {
+        if (o.status === 'OPEN' && o.slug) activeSlugs.add(o.slug);
+      }
+      for (const [slug, inv] of this.inventories.entries()) {
+        if (inv.yesShares > 1e-4 || inv.noShares > 1e-4) activeSlugs.add(slug);
+      }
+
+      const currentActiveCandidates = Array.from(this.candidates.values()).filter((c) =>
+        activeSlugs.has(c.slug)
+      );
+      const remainingSlots = Math.max(0, maxActiveMarkets - activeSlugs.size);
+      const newEligibleCandidates = Array.from(this.candidates.values())
         .filter((c) => {
+          if (activeSlugs.has(c.slug)) return false;
           const drift = Math.abs(c.midpoint - c.initialMidpoint);
           return c.seenCount >= minSeenCount && drift <= maxTotalDrift && c.yesTokenId && c.noTokenId;
         })
-        .slice(0, maxActiveMarkets);
+        .slice(0, remainingSlots);
+
+      const eligible = [...currentActiveCandidates, ...newEligibleCandidates];
 
       for (const market of eligible) {
         const lastMerge = this.recentMergeAt.get(market.slug) ?? 0;
@@ -986,9 +1001,15 @@ export class PassiveQuotingEngine {
         }
 
         const requiredCash = (needYes ? yesCostUsd : 0) + (needNo ? noCostUsd : 0);
-        if (isDryRun && this.currentConfig?.availableCash) {
+        if (this.currentConfig?.availableCash) {
           const cash = this.currentConfig.availableCash();
           if (cash < requiredCash) {
+            if (!isDryRun) {
+              console.log(
+                'PASSIVE_MM',
+                `⚠️ [LIVE] Par ignorado em ${market.slug}: saldo disponível ($${cash.toFixed(2)}) < necessário ($${requiredCash.toFixed(2)}).`
+              );
+            }
             continue;
           }
         }

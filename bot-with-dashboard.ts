@@ -166,16 +166,16 @@ let CONFIG = {
     topN: 25,
 
     maxActiveMarkets: 1,          // Começa com 1 mercado em LIVE
-    maxInventoryUsdPerSide: 5.0,
+    maxInventoryUsdPerSide: 3.5,
     minSeenCount: 3,
     maxTotalDrift: 0.04,
     maxAdverseMoveToCancel: 0.006,
 
-    minTradeValueUSD: 5.0,
-    minTradeSize: 5.0,            // ~$4.40–$4.95 para 5 shares por perna
-    maxTradeSize: 5.5,
+    minTradeValueUSD: 4.5,
+    minTradeSize: 4.5,            // ~$4.40–$4.95 para 5 shares por perna
+    maxTradeSize: 5.2,
     capitalPercentage: 0.05,
-    maxSizePerTrade: 5.5,
+    maxSizePerTrade: 5.2,
   },
 
   dryRun: process.env.DRY_RUN !== 'false',
@@ -279,6 +279,7 @@ const financialState = {
 };
 
 const processedTrades = new Set<string>();
+let liveFreeBalance = 0;
 
 // ============================================================================
 // UTILITÁRIOS E GESTÃO DE RISCO
@@ -1514,7 +1515,11 @@ async function updateBalances(sdk: PolymarketSDK) {
   if (!swapService) return;
   try {
     const balances = await swapService.getBalances();
-    const polymarketBalances = await sdk.tradingService.getPolymarketBalances()
+    const polymarketBalances = await sdk.tradingService.getPolymarketBalances();
+    const parsedFree = Number(polymarketBalances.freeBalance);
+    if (Number.isFinite(parsedFree) && parsedFree >= 0) {
+      liveFreeBalance = parsedFree;
+    }
 
     let changed = false;
 
@@ -1651,6 +1656,7 @@ async function setupDirectTrading(sdk: PolymarketSDK) {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function setupMarketMaking(sdk: PolymarketSDK) {
+  const getLiveCash = () => Math.max(0, liveFreeBalance || state.usdcEBalance || 0);
   sdk.marketMaking.startScanner({
     intervalMs: CONFIG.passiveMarketMaking.scanIntervalMs ?? 2 * 60 * 1000,
     minSpread: CONFIG.passiveMarketMaking.minSpread ?? 0.02,
@@ -1682,13 +1688,18 @@ async function setupMarketMaking(sdk: PolymarketSDK) {
       minOrderUsd: CONFIG.passiveMarketMaking.minOrderUsd ?? 1.05,
       amount: () =>
         calculateDynamicTradeAmount(
-          financialState.availableCash ?? state.usdcBalance,
+          CONFIG.dryRun
+            ? (financialState.availableCash ?? state.usdcBalance)
+            : getLiveCash(),
           state.consecutiveLosses,
           CONFIG.passiveMarketMaking
         ),
       isCanTrade: () => canTradePassiveMM(),
       positions: () => realPositions,
-      availableCash: () => financialState.availableCash ?? 0,
+      availableCash: () =>
+        CONFIG.dryRun
+          ? (financialState.availableCash ?? 0)
+          : getLiveCash(),
       onReserveCash: (amountUsd) => {
         financialState.availableCash = Number(
           ((financialState.availableCash ?? 0) - amountUsd).toFixed(4)
@@ -1803,7 +1814,7 @@ async function setupMarketMaking(sdk: PolymarketSDK) {
 
               await sleep(2500);
             }
-            
+
             if (!mergeRes?.success) {
               log(
                 'WARN',
