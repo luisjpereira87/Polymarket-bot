@@ -967,7 +967,7 @@ export class TradingService {
     }
   }
 
-  async mergePassivePair(params: {
+  async mergePassivePair__(params: {
     conditionId?: string;
     yesTokenId?: string;
     noTokenId?: string;
@@ -1022,6 +1022,225 @@ export class TradingService {
             errorMsg: check.reason || 'Saldo insuficiente de YES/NO para merge',
           };
         }
+
+        const res = await ctf.mergeByTokenIds(
+          conditionId,
+          { yesTokenId, noTokenId },
+          formattedAmount
+        );
+
+        if (res.success) {
+          return {
+            success: true,
+            txHash: res.txHash,
+          };
+        }
+
+        lastError = 'mergeByTokenIds devolveu success=false';
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+        const isNetworkIssue =
+          /network|detect network|timeout|fetch failed|econnrefused|enotfound|502|503|504/i.test(
+            lastError
+          );
+        if (!isNetworkIssue) {
+          return { success: false, errorMsg: lastError };
+        }
+      }
+    }
+
+    return {
+      success: false,
+      errorMsg: lastError,
+    };
+  }
+
+
+  private relayerClientPromise?: Promise<
+    Awaited<ReturnType<(typeof import('@polymarket/client'))['createSecureClient']>>
+  >;
+
+  private async getRelayerClient(walletAddress: string) {
+    if (!this.relayerClientPromise) {
+      this.relayerClientPromise = (async () => {
+        const signerKey =
+          process.env.SIGNER_PRIVATE_KEY ||
+          process.env.POLYMARKET_PRIVATE_KEY ||
+          process.env.PRIVATE_KEY ||
+          this.config?.privateKey;
+        const apiKey = process.env.POLYMARKET_RELAYER_API_KEY;
+        const apiKeyAddress = process.env.POLYMARKET_RELAYER_API_KEY_ADDRESS;
+
+        if (!signerKey) {
+          throw new Error('Chave privada do signer não configurada para o Relayer');
+        }
+        if (!apiKey || !apiKeyAddress) {
+          throw new Error(
+            'POLYMARKET_RELAYER_API_KEY ou POLYMARKET_RELAYER_API_KEY_ADDRESS em falta no ambiente'
+          );
+        }
+
+        const { createSecureClient, relayerApiKey } = await import('@polymarket/client');
+        const { privateKey } = await import('@polymarket/client/viem');
+
+        return createSecureClient({
+          signer: privateKey(signerKey as `0x${string}`),
+          wallet: walletAddress as `0x${string}`,
+          apiKey: relayerApiKey({
+            key: apiKey,
+            address: apiKeyAddress as `0x${string}`,
+          }),
+        });
+      })().catch((err) => {
+        this.relayerClientPromise = undefined;
+        throw err;
+      });
+    }
+
+    return this.relayerClientPromise;
+  }
+
+  async mergePassivePair(params: {
+    conditionId?: string;
+    yesTokenId?: string;
+    noTokenId?: string;
+    amount: number;
+  }): Promise<{ success: boolean; txHash?: string; errorMsg?: string }> {
+    const { conditionId, yesTokenId, noTokenId, amount } = params;
+
+    if (!conditionId) {
+      return { success: false, errorMsg: 'conditionId em falta para executar merge on-chain' };
+    }
+    if (!yesTokenId || !noTokenId) {
+      return { success: false, errorMsg: 'yesTokenId ou noTokenId em falta para mergeByTokenIds' };
+    }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return { success: false, errorMsg: `Quantidade inválida para merge: ${amount}` };
+    }
+
+    const formattedAmount = amount.toFixed(4);
+    if (Number(formattedAmount) <= 0) {
+      return { success: false, errorMsg: `Quantidade demasiado pequena após arredondar: ${amount}` };
+    }
+
+    const rpcCandidates = [
+      this.rpc,
+      process.env.POLYGON_RPC,
+      process.env.RPC_URL,
+      'https://polygon-bor-rpc.publicnode.com',
+      'https://polygon-rpc.com',
+    ].filter((u): u is string => Boolean(u && u.trim()));
+
+    const chainId = Number(this.chainId || POLYGON_MAINNET);
+    const holderAddress = (
+      this.funderAddress ||
+      process.env.POLYMARKET_FUNDER_ADDRESS ||
+      process.env.POLYMARKET_WALLET_ADDRESS ||
+      this.wallet.address
+    ).trim();
+    const isDirectEoa = holderAddress.toLowerCase() === this.wallet.address.toLowerCase();
+
+    const CTF_ADDR = '0x4D97DCd97eC945f40cF65F87097ACe5EA0476045';
+    const NEG_RISK_ADAPTER_ADDR = '0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296';
+
+    let negRisk = false;
+    try {
+      negRisk = await this.isNegRisk(yesTokenId);
+    } catch {
+      negRisk = false;
+    }
+
+    const targetContract = negRisk ? NEG_RISK_ADAPTER_ADDR : CTF_ADDR;
+    const neededWei = BigInt(Math.round(Number(formattedAmount) * 1e6));
+
+    let lastError = 'Erro desconhecido ao executar merge';
+
+    for (const rpcUrl of rpcCandidates) {
+      try {
+        const { ethers } = await import('ethers');
+        const provider = new ethers.providers.JsonRpcProvider(rpcUrl, {
+          name: 'matic',
+          chainId,
+        });
+        const erc1155 = new ethers.Contract(
+          CTF_ADDR,
+          ['function balanceOf(address account, uint256 id) view returns (uint256)'],
+          provider
+        );
+
+        const [yesRaw, noRaw] = await Promise.all([
+          erc1155.balanceOf(holderAddress, yesTokenId),
+          erc1155.balanceOf(holderAddress, noTokenId),
+        ]);
+
+        const yesBal = BigInt(yesRaw.toString());
+        const noBal = BigInt(noRaw.toString());
+
+        if (yesBal < neededWei) {
+          return {
+            success: false,
+            errorMsg: `Saldo YES insuficiente em ${holderAddress} (negRisk=${negRisk}, alvo=${targetContract}). Tem: ${Number(yesBal) / 1e6}, Precisa: ${formattedAmount}`,
+          };
+        }
+        if (noBal < neededWei) {
+          return {
+            success: false,
+            errorMsg: `Saldo NO insuficiente em ${holderAddress} (negRisk=${negRisk}, alvo=${targetContract}). Tem: ${Number(noBal) / 1e6}, Precisa: ${formattedAmount}`,
+          };
+        }
+
+        if (!isDirectEoa) {
+          const relayerClient = await this.getRelayerClient(holderAddress);
+          const txResult = (await relayerClient.mergePositions({
+            conditionId,
+            amount: neededWei,
+          })) as { transactionHash?: string; txHash?: string; transactionId?: string } | undefined;
+
+          const txHash = txResult?.transactionHash || txResult?.txHash;
+          if (!txHash && !txResult?.transactionId) {
+            return {
+              success: false,
+              errorMsg: `Relayer não devolveu transactionHash nem transactionId para ${conditionId} (negRisk=${negRisk}, alvo=${targetContract})`,
+            };
+          }
+
+          if (!txHash) {
+            return {
+              success: true,
+              errorMsg: `Submetido no relayer (transactionId=${txResult?.transactionId}) sem txHash imediato`,
+            };
+          }
+
+          try {
+            const receipt = await provider.waitForTransaction(txHash, 1, 60_000);
+            if (!receipt || receipt.status !== 1) {
+              return {
+                success: false,
+                txHash,
+                errorMsg: `Transação de merge revertida ou sem recibo válido (txHash=${txHash}, status=${receipt?.status})`,
+              };
+            }
+          } catch (waitErr) {
+            const waitMsg = waitErr instanceof Error ? waitErr.message : String(waitErr);
+            return {
+              success: false,
+              txHash,
+              errorMsg: `Falha ou timeout ao aguardar recibo da tx ${txHash}: ${waitMsg}`,
+            };
+          }
+
+          return {
+            success: true,
+            txHash,
+          };
+        }
+
+        const ctf = new CTFClient({
+          privateKey: this.config.privateKey,
+          rpcUrl,
+          chainId,
+        });
+        this.ctf = ctf;
 
         const res = await ctf.mergeByTokenIds(
           conditionId,

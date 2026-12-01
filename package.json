@@ -53,6 +53,7 @@
   },
   "dependencies": {
     "@catalyst-team/cache": "^0.2.0",
+    "@polymarket/client": "^0.20.1",
     "@polymarket/clob-client-v2": "^1.1.0",
     "@polymarket/real-time-data-client": "^1.4.0",
     "@types/ws": "^8.18.1",
@@ -60,7 +61,7 @@
     "dotenv": "^17.4.2",
     "ethers": "5",
     "isomorphic-ws": "^5.0.0",
-    "viem": "^2.56.3",
+    "viem": "^2.58.8",
     "ws": "^8.21.3"
   },
   "devDependencies": {
