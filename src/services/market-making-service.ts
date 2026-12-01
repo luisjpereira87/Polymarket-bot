@@ -939,6 +939,7 @@ export class PassiveQuotingEngine {
           noPrice < minQuotePrice ||
           noPrice > maxQuotePrice
         ) {
+          console.log('PASSIVE_MM', `⏭️ [SKIP_PRICE] ${market.slug}: YES=${yesPrice} NO=${noPrice}`);
           continue;
         }
 
@@ -977,6 +978,10 @@ export class PassiveQuotingEngine {
         }
 
         if (sharesToUse < minOrderShares) {
+          console.log(
+            'PASSIVE_MM',
+            `⏭️ [SKIP_SHARES] ${market.slug}: shares=${sharesToUse} < ${minOrderShares} (budget=${orderSizeUsd}, yesCap=${remainingYesCap}, noCap=${remainingNoCap}, combined=${combinedPrice})`
+          );
           continue;
         }
 
@@ -1004,12 +1009,10 @@ export class PassiveQuotingEngine {
         if (this.currentConfig?.availableCash) {
           const cash = this.currentConfig.availableCash();
           if (cash < requiredCash) {
-            if (!isDryRun) {
-              console.log(
-                'PASSIVE_MM',
-                `⚠️ [LIVE] Par ignorado em ${market.slug}: saldo disponível ($${cash.toFixed(2)}) < necessário ($${requiredCash.toFixed(2)}).`
-              );
-            }
+            console.log(
+              'PASSIVE_MM',
+              `⏭️ [SKIP_CASH] ${market.slug}: cash=$${cash.toFixed(2)} < required=$${requiredCash.toFixed(2)}`
+            );
             continue;
           }
         }
