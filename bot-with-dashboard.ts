@@ -156,6 +156,7 @@ let CONFIG = {
     maxSpread: 0.12,
     minLiquidity: 5000,
     minHoursToClose: 48,
+    maxHoursToClose: 720,
     minPrice: 0.15,
     maxPrice: 0.85,
     minQuotePrice: 0.15,
@@ -1654,6 +1655,7 @@ async function setupMarketMaking(sdk: PolymarketSDK) {
     maxSpread: CONFIG.passiveMarketMaking.maxSpread ?? 0.12,
     minLiquidity: CONFIG.passiveMarketMaking.minLiquidity ?? 10000,
     minHoursToClose: CONFIG.passiveMarketMaking.minHoursToClose ?? 48,
+    maxHoursToClose: CONFIG.passiveMarketMaking.maxHoursToClose ?? 720,
     minPrice: CONFIG.passiveMarketMaking.minPrice ?? 0.15,
     maxPrice: CONFIG.passiveMarketMaking.maxPrice ?? 0.85,
     topN: CONFIG.passiveMarketMaking.topN ?? 10,
@@ -2278,7 +2280,7 @@ async function main() {
   await setupDipArb(sdk);
   await setupDirectTrading(sdk);
   await setupPortfolioManager(sdk);
-  
+
   await setupPriceMonitor(sdk);
   await setupMarketMaking(sdk);
 
