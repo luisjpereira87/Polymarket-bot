@@ -428,6 +428,8 @@ export class PassiveQuotingEngine {
   private currentCallbacks: PassiveQuotingCallbacks = {};
   private wsEventsCount = 0;
   private hasRehydratedOpenOrders = false;
+  private recentMergeAt = new Map<string, number>();
+  private readonly postMergeCooldownMs = 5_000;
 
   constructor(
     private readonly orderbookService?: {
@@ -801,10 +803,18 @@ export class PassiveQuotingEngine {
             continue;
           }
 
-          const sideMid = order.side === 'BUY_YES' ? market.midpoint : 1 - market.midpoint;
-          const impliedSideMid = order.price + market.spread / 2;
-          if (impliedSideMid - sideMid > maxAdverseMoveToCancel) {
-            await this.cancelOrder(order, `Movimento adverso de ${(impliedSideMid - sideMid).toFixed(4)}`);
+          const hasAnyInventory =
+            (inv?.yesShares ?? 0) > 1e-4 || (inv?.noShares ?? 0) > 1e-4;
+          const hasAnyOrderInMarket = Array.from(this.orders.values()).some(
+            (o) => o.id !== order.id && o.slug === order.slug && o.status === 'OPEN'
+          );
+
+          if (!hasAnyInventory && !hasAnyOrderInMarket) {
+            const sideMid = order.side === 'BUY_YES' ? market.midpoint : 1 - market.midpoint;
+            const impliedSideMid = order.price + market.spread / 2;
+            if (impliedSideMid - sideMid > maxAdverseMoveToCancel) {
+              await this.cancelOrder(order, `Movimento adverso de ${(impliedSideMid - sideMid).toFixed(4)}`);
+            }
           }
         } finally {
           this.evaluatingOrderIds.delete(order.id);
@@ -1717,5 +1727,9 @@ export class PassiveQuotingEngine {
         );
       }
     }
+  }
+
+  public markRecentMerge(slug: string): void {
+    this.recentMergeAt.set(slug, Date.now());
   }
 }

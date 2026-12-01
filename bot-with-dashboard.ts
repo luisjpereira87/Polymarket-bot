@@ -1648,6 +1648,8 @@ async function setupDirectTrading(sdk: PolymarketSDK) {
   );
 }
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 async function setupMarketMaking(sdk: PolymarketSDK) {
   sdk.marketMaking.startScanner({
     intervalMs: CONFIG.passiveMarketMaking.scanIntervalMs ?? 2 * 60 * 1000,
@@ -1762,13 +1764,46 @@ async function setupMarketMaking(sdk: PolymarketSDK) {
               return;
             }
 
-            const mergeRes = await (sdk.tradingService as any).mergePassivePair({
-              conditionId: event.conditionId,
-              yesTokenId: event.yesTokenId,
-              noTokenId: event.noTokenId,
-              amount: event.matchedShares,
-            });
+            // Pequena pausa inicial para dar tempo à CLOB/carteira de sincronizar o último fill
+            await sleep(2500);
 
+            const maxAttempts = 4;
+            let mergeRes: any = null;
+
+            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+              if (typeof updateBalances === 'function') {
+                await updateBalances(sdk);
+              }
+
+              mergeRes = await (sdk.tradingService as any).mergePassivePair({
+                conditionId: event.conditionId,
+                yesTokenId: event.yesTokenId,
+                noTokenId: event.noTokenId,
+                amount: event.matchedShares,
+              });
+
+              if (mergeRes?.success) {
+                break;
+              }
+
+              const errMsg = String(mergeRes?.errorMsg ?? 'erro desconhecido');
+              const isSyncLag =
+                errMsg.toLowerCase().includes('insufficient') ||
+                errMsg.toLowerCase().includes('balance') ||
+                errMsg.toLowerCase().includes('allowance');
+
+              log(
+                'WARN',
+                `⏳ [LIVE MERGE] Tentativa ${attempt}/${maxAttempts} falhou em ${event.slug}: ${errMsg}`
+              );
+
+              if (!isSyncLag || attempt === maxAttempts) {
+                break;
+              }
+
+              await sleep(2500);
+            }
+            
             if (!mergeRes?.success) {
               log(
                 'WARN',
@@ -1802,6 +1837,9 @@ async function setupMarketMaking(sdk: PolymarketSDK) {
             }
 
             state.merges = (state.merges ?? 0) + 1;
+
+            (sdk.passiveQuotingEngine as any).markRecentMerge?.(event.slug);
+
             log(
               'TRADE',
               `✅ [LIVE MERGE CONFIRMADO] ${event.slug} | TX: ${mergeRes.txHash ?? 'N/A'} | PnL: $${netProfit.toFixed(4)}`
@@ -2377,3 +2415,5 @@ main().catch((err) => {
   console.error('Erro Fatal:', err.message);
   process.exit(1);
 });
+
+
