@@ -1838,7 +1838,7 @@ async function setupMarketMaking(sdk: PolymarketSDK) {
 
             state.merges = (state.merges ?? 0) + 1;
 
-            (sdk.passiveQuotingEngine as any).markRecentMerge?.(event.slug);
+            sdk.passiveQuotingEngine.markRecentMerge(event.slug);
 
             log(
               'TRADE',
