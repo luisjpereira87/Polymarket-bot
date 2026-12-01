@@ -894,6 +894,11 @@ export class PassiveQuotingEngine {
         .slice(0, maxActiveMarkets);
 
       for (const market of eligible) {
+        const lastMerge = this.recentMergeAt.get(market.slug) ?? 0;
+        if (Date.now() - lastMerge < this.postMergeCooldownMs) {
+          continue;
+        }
+
         const inv = this.getOrCreateInventory(market.slug);
         if (market.conditionId) inv.conditionId = market.conditionId;
         if (market.yesTokenId) inv.yesTokenId = market.yesTokenId;
