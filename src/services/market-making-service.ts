@@ -1969,7 +1969,24 @@ export class PassiveQuotingEngine {
                 return Boolean(sameCandidatePair || unmatchedFilledSlug);
               });
 
-            const outcomeRaw = String(remote?.outcome ?? '').toLowerCase();
+            const resolvedSlug = String(
+              remote?.marketSlug ??
+              remote?.slug ??
+              matchedCandidate?.slug ??
+              matchedFilledOrder?.slug ??
+              ''
+            ).trim();
+
+            if (!resolvedSlug) {
+              console.warn(
+                'PASSIVE_MM',
+                `⚠️ Ordem OPEN ignorada na rehidratação por falta de slug legível (tokenId=${tokenId.slice(0, 14)}..., id=${extId})`
+              );
+              continue;
+            }
+            const slug = resolvedSlug;
+
+            const outcomeRaw = String(remote?.outcome ?? '').trim().toLowerCase();
             let outcome: 'Yes' | 'No';
             if (matchedCandidate?.noTokenId === tokenId || outcomeRaw === 'no' || outcomeRaw === 'down') {
               outcome = 'No';
@@ -1982,13 +1999,6 @@ export class PassiveQuotingEngine {
             }
 
             const side: 'BUY_YES' | 'BUY_NO' = outcome === 'No' ? 'BUY_NO' : 'BUY_YES';
-            const slug = String(
-              remote?.marketSlug ??
-              remote?.slug ??
-              matchedCandidate?.slug ??
-              matchedFilledOrder?.slug ??
-              tokenId
-            );
             const price = Number(remote?.price ?? 0);
             const shares = Number(
               remote?.remainingSize ??
@@ -1998,6 +2008,8 @@ export class PassiveQuotingEngine {
               remote?.size ??
               0
             );
+            if (price <= 0 || shares <= 0) continue;
+
             const sizeUsd = Number((shares * price).toFixed(4));
             const id = `pmm_open_${++this.orderSeq}`;
 
@@ -2034,5 +2046,15 @@ export class PassiveQuotingEngine {
 
   public markRecentMerge(slug: string): void {
     this.recentMergeAt.set(slug, Date.now());
+  }
+
+  public hasMarket(slug: string): boolean {
+    if (!slug) return false;
+    if (this.candidates.has(slug)) return true;
+    const inv = this.inventories.get(slug);
+    if (inv && (inv.yesShares > 1e-4 || inv.noShares > 1e-4 || inv.completedPairs > 0)) {
+      return true;
+    }
+    return Array.from(this.orders.values()).some((o) => o.slug === slug && o.status === 'OPEN');
   }
 }

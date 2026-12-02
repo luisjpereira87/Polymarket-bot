@@ -1720,7 +1720,7 @@ async function setupMarketMaking(sdk: PolymarketSDK) {
       orphanMinProfitPct: CONFIG.passiveMarketMaking.orphanMinProfitPct ?? 0.02,
       orphanCheckIntervalMs: CONFIG.passiveMarketMaking.orphanCheckIntervalMs ?? 60_000,
       onOrphanClosed: async (ev) => {
-        const posKey = `${ev.slug}-${ev.outcome}`;
+        const posKey = buildPositionKey(ev.slug, ev.outcome);
         const existingPos = realPositions.get(posKey) as any;
 
         if (existingPos && typeof existingPos.size === 'number') {
@@ -1761,8 +1761,8 @@ async function setupMarketMaking(sdk: PolymarketSDK) {
         processTradeExecution(sdk, trade, result);
       },
       onPairMerged: async (event) => {
-        const yesKey = `${event.slug}-Yes`;
-        const noKey = `${event.slug}-No`;
+        const yesKey = buildPositionKey(event.slug, 'Yes');
+        const noKey = buildPositionKey(event.slug, 'No');
         const yesPos = realPositions.get(yesKey);
         const noPos = realPositions.get(noKey);
 
@@ -1955,11 +1955,33 @@ function isCryptoPosition(title?: string, slug?: string, eventSlug?: string): bo
   return cryptoKeywords.some(keyword => searchableText.includes(keyword));
 }
 
-function detectStrategy(pos: any, allPositions: any[], existingStrategy?: PositionStrategy): PositionStrategy {
-  // 1. Mantém se já estava marcado como MARKET_MAKING
-  if (existingStrategy === 'MARKET_MAKING') return 'MARKET_MAKING';
+function normalizeOutcome(rawOutcome?: unknown, fallbackKey?: string): 'Yes' | 'No' {
+  const raw = String(rawOutcome ?? '').trim().toLowerCase();
+  if (raw === 'no' || raw === 'down') return 'No';
+  if (raw === 'yes' || raw === 'up') return 'Yes';
 
-  // 2. Mesma slug + mesma quantidade (ex.: perna Yes e No de Market Making)
+  if (fallbackKey) {
+    const lowerKey = fallbackKey.trim().toLowerCase();
+    if (lowerKey.endsWith('-no') || lowerKey.endsWith(':no')) return 'No';
+    if (lowerKey.endsWith('-yes') || lowerKey.endsWith(':yes')) return 'Yes';
+  }
+
+  return 'Yes';
+}
+
+function buildPositionKey(slug: string, rawOutcome?: unknown, fallbackKey?: string): string {
+  const outcome = normalizeOutcome(rawOutcome, fallbackKey);
+  return `${slug}-${outcome}`;
+}
+
+function detectStrategy(
+  pos: any,
+  allPositions: any[],
+  existingStrategy?: PositionStrategy,
+  isKnownMmMarket?: boolean
+): PositionStrategy {
+  if (existingStrategy === 'MARKET_MAKING' || isKnownMmMarket) return 'MARKET_MAKING';
+
   const slug = pos?.slug || pos?.eventSlug || pos?.marketSlug;
   const size = Number(pos?.size) || 0;
   if (slug && size > 0) {
@@ -1969,7 +1991,6 @@ function detectStrategy(pos: any, allPositions: any[], existingStrategy?: Positi
     if (sameSlugAndSize.length >= 2) return 'MARKET_MAKING';
   }
 
-  // 3. Caso contrário: crypto -> DIRECT_TRADING, resto -> SMART_MONEY
   return isCryptoPosition(pos?.title, pos?.slug, pos?.eventSlug) ? 'DIRECT_TRADING' : 'SMART_MONEY';
 }
 
@@ -1989,8 +2010,15 @@ async function setupPortfolioManager(sdk: PolymarketSDK) {
   const getPosKey = (p: any): string | null => {
     const slug = p.slug || p.eventSlug || p.marketSlug;
     if (!slug) return null;
-    const outcome = p.outcome ? `-${p.outcome}` : '';
+    const outcome = p.outcome ? `-${normalizeOutcome(p.outcome)}` : '';
     return `${slug}${outcome}`;
+  };
+
+  const checkKnownMmMarket = (slug?: string): boolean => {
+    if (!slug) return false;
+    return typeof (sdk as any)?.passiveQuotingEngine?.hasMarket === 'function'
+      ? Boolean((sdk as any).passiveQuotingEngine.hasMarket(slug))
+      : false;
   };
 
   try {
@@ -2025,6 +2053,7 @@ async function setupPortfolioManager(sdk: PolymarketSDK) {
             persistedStrategies.get(posKey) ??
             (tokenId ? persistedStrategies.get(String(tokenId)) : undefined) ??
             persistedStrategies.get(`slug:${marketSlug}`);
+          const isKnownMmMarket = checkKnownMmMarket(marketSlug);
 
           realPositions.set(posKey, {
             marketSlug,
@@ -2037,7 +2066,7 @@ async function setupPortfolioManager(sdk: PolymarketSDK) {
             tokenId,
             endDate,
             isCrypto: isCryptoPosition(p.title, p.slug, p.eventSlug),
-            strategy: savedStrategy ?? detectStrategy(p, positions),
+            strategy: savedStrategy ?? detectStrategy(p, positions, undefined, isKnownMmMarket),
           });
         }
       }
@@ -2126,6 +2155,7 @@ async function setupPortfolioManager(sdk: PolymarketSDK) {
             persistedStrategies.get(posKey) ??
             (tokenId ? persistedStrategies.get(String(tokenId)) : undefined) ??
             persistedStrategies.get(`slug:${marketSlug}`);
+          const isKnownMmMarket = checkKnownMmMarket(marketSlug);
 
           if (realPositions.has(posKey)) {
             const existing = realPositions.get(posKey);
@@ -2135,7 +2165,10 @@ async function setupPortfolioManager(sdk: PolymarketSDK) {
               existing.tokenId = tokenId;
               existing.endDate = parseEndDate(p.endDate, marketSlug);
               existing.isCrypto = isCryptoPosition(p.title, p.slug, p.eventSlug);
-              existing.strategy = savedStrategy ?? existing.strategy ?? detectStrategy(p, enrichedPositions, existing.strategy);
+              existing.strategy =
+                savedStrategy ??
+                existing.strategy ??
+                detectStrategy(p, enrichedPositions, existing.strategy, isKnownMmMarket);
               // 🛡️ NOTA: O timestamp NÃO é tocado aqui, preservando a idade real da posição para o Stop-Loss!
             }
           } else {
@@ -2150,7 +2183,7 @@ async function setupPortfolioManager(sdk: PolymarketSDK) {
               tokenId,
               endDate: parseEndDate(p.endDate, marketSlug),
               isCrypto: isCryptoPosition(p.title, p.slug, p.eventSlug),
-              strategy: savedStrategy ?? detectStrategy(p, positions),
+              strategy: savedStrategy ?? detectStrategy(p, positions, undefined, isKnownMmMarket),
             });
           }
         }
