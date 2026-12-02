@@ -176,6 +176,11 @@ let CONFIG = {
     maxTradeSize: 5.5,
     capitalPercentage: 0.05,
     maxSizePerTrade: 5.5,
+
+    orphanTakeProfitEnabled: true,
+    orphanTakeProfitAfterMs: 4 * 60 * 60 * 1000,
+    orphanMinProfitPct: 0.10,
+    orphanCheckIntervalMs: 60_000,
   },
 
   dryRun: process.env.DRY_RUN !== 'false',
@@ -1710,6 +1715,46 @@ async function setupMarketMaking(sdk: PolymarketSDK) {
           ((financialState.availableCash ?? 0) + amountUsd).toFixed(4)
         );
       },
+      orphanTakeProfitEnabled: CONFIG.passiveMarketMaking.orphanTakeProfitEnabled ?? true,
+      orphanTakeProfitAfterMs: CONFIG.passiveMarketMaking.orphanTakeProfitAfterMs ?? 2 * 60 * 60 * 1000,
+      orphanMinProfitPct: CONFIG.passiveMarketMaking.orphanMinProfitPct ?? 0.02,
+      orphanCheckIntervalMs: CONFIG.passiveMarketMaking.orphanCheckIntervalMs ?? 60_000,
+      onOrphanClosed: async (ev) => {
+        const posKey = `${ev.slug}-${ev.outcome}`;
+        const existingPos = realPositions.get(posKey) as any;
+
+        if (existingPos && typeof existingPos.size === 'number') {
+          const remaining = Number((existingPos.size - ev.shares).toFixed(4));
+          if (remaining <= 0.001) {
+            realPositions.delete(posKey);
+            liveMarketPrices.delete(posKey);
+          } else {
+            realPositions.set(posKey, { ...existingPos, size: remaining });
+          }
+        } else {
+          realPositions.delete(posKey);
+          liveMarketPrices.delete(posKey);
+        }
+
+        if (CONFIG.dryRun) {
+          financialState.committedCapital = Math.max(
+            0,
+            Number(((financialState.committedCapital || 0) - ev.costUsd).toFixed(4))
+          );
+          financialState.availableCash = Number(
+            ((financialState.availableCash || 0) + ev.payoutUsd).toFixed(4)
+          );
+        } else if (typeof updateBalances === 'function') {
+          await updateBalances(sdk);
+        }
+
+        recordTrade(ev.netProfit, strategyOf({ traderAddress: 'PassiveMM-ORPHAN-TP' } as any));
+        log(
+          'TRADE',
+          `🎯 [ORPHAN TP] ${ev.slug} (${ev.outcome}) fechado @ $${ev.exitPrice.toFixed(4)} | PnL: $${ev.netProfit.toFixed(4)}`
+        );
+        updateDashboard();
+      },
     },
     {
       onTrade: async (trade, result) => {
@@ -1864,7 +1909,7 @@ async function setupMarketMaking(sdk: PolymarketSDK) {
 
         updateDashboard();
       },
-    }
+    },
   );
 }
 

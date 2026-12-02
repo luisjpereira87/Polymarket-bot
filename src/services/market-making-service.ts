@@ -92,7 +92,7 @@ export class PassiveMarketMakingService {
     const maxSpread = options.maxSpread ?? 0.12;
     const minLiquidity = options.minLiquidity ?? 2000;
     const minHoursToClose = options.minHoursToClose ?? 24;
-    const maxHoursToClose = options.maxHoursToClose ?? 168; // Máximo 7 dias até fechar
+    const maxHoursToClose = options.maxHoursToClose ?? 168;
     const minPrice = options.minPrice ?? 0.15;
     const maxPrice = options.maxPrice ?? 0.85;
     const topN = options.topN ?? 10;
@@ -330,6 +330,19 @@ export interface WsBookCacheEntry {
   updatedAt: number;
 }
 
+export interface OrphanClosedEvent {
+  slug: string;
+  outcome: 'Yes' | 'No';
+  tokenId: string;
+  shares: number;
+  avgEntryPrice: number;
+  exitPrice: number;
+  costUsd: number;
+  payoutUsd: number;
+  netProfit: number;
+  txHash?: string;
+}
+
 export interface PassiveQuotingConfig {
   enabled: boolean;
   dryRun?: boolean;
@@ -347,6 +360,11 @@ export interface PassiveQuotingConfig {
   maxCombinedPrice?: number;
   wsMarketUrl?: string;
   wsMaxStaleMs?: number;
+  orphanTakeProfitEnabled?: boolean;
+  orphanTakeProfitAfterMs?: number;
+  orphanMinProfitPct?: number;
+  orphanCheckIntervalMs?: number;
+  onOrphanClosed?: (event: OrphanClosedEvent) => Promise<void> | void;
   amount: () => number;
   isCanTrade?: () => boolean;
   positions?: () => Map<string, unknown> | null;
@@ -406,13 +424,18 @@ export interface PassiveMarketInventory {
   noShares: number;
   yesCostUsd: number;
   noCostUsd: number;
+  yesOpenedAt?: number;
+  noOpenedAt?: number;
   completedPairs: number;
   realizedPairPnlUsd: number;
 }
 
 export class PassiveQuotingEngine {
   private timer: NodeJS.Timeout | null = null;
+  private orphanTimer: NodeJS.Timeout | null = null;
   private isTicking = false;
+  private isCheckingOrphans = false;
+  private closingOrphans = new Set<string>();
   private candidates = new Map<string, PassiveMarketCandidate>();
   private orders = new Map<string, DryRunQuoteOrder>();
   private inventories = new Map<string, PassiveMarketInventory>();
@@ -435,6 +458,10 @@ export class PassiveQuotingEngine {
     private readonly orderbookService?: {
       getBestBidPrice?: (tokenId: string) => Promise<number | null>;
       getBestAskPrice?: (tokenId: string) => Promise<number | null>;
+      getOrderBook?: (tokenId: string) => Promise<{
+        bids?: Array<{ price: string | number; size: string | number }>;
+        asks?: Array<{ price: string | number; size: string | number }>;
+      } | null>;
     },
     private readonly tradingService?: {
       createLimitOrder?: (params: {
@@ -442,13 +469,13 @@ export class PassiveQuotingEngine {
         side: 'BUY' | 'SELL';
         price: number;
         size: number;
-        orderType?: 'GTC' | 'GTD';
-      }) => Promise<{ success: boolean; orderId?: string; errorMsg?: string }>;
+        orderType?: 'GTC' | 'GTD' | 'FOK' | 'FAK';
+      }) => Promise<{ success: boolean; orderId?: string; txHash?: string; errorMsg?: string }>;
       createMarketOrder?: (params: {
         tokenId: string;
         side: 'BUY' | 'SELL';
         amount: number;
-      }) => Promise<{ success: boolean; errorMsg?: string }>;
+      }) => Promise<{ success: boolean; txHash?: string; errorMsg?: string }>;
       getOrder?: (orderId: string) => Promise<{
         id: string;
         status: string;
@@ -498,6 +525,10 @@ export class PassiveQuotingEngine {
       clearInterval(this.timer);
       this.timer = null;
     }
+    if (this.orphanTimer) {
+      clearInterval(this.orphanTimer);
+      this.orphanTimer = null;
+    }
 
     this.connectMarketWs(config.wsMarketUrl ?? 'wss://ws-subscriptions-clob.polymarket.com/ws/market');
 
@@ -514,6 +545,17 @@ export class PassiveQuotingEngine {
       void this.executeTick(config, callbacks);
     }, intervalMs);
 
+    if (config.orphanTakeProfitEnabled) {
+      const orphanIntervalMs = config.orphanCheckIntervalMs ?? 60_000;
+      console.log(
+        'PASSIVE_MM',
+        `🎯 Monitor de pernas órfãs ativo fora do executeTick (intervalo: ${Math.round(orphanIntervalMs / 1000)}s)`
+      );
+      this.orphanTimer = setInterval(() => {
+        void this.checkOrphanTakeProfit();
+      }, orphanIntervalMs);
+    }
+
     return {
       unsubscribe: () => this.stop(),
     };
@@ -521,16 +563,210 @@ export class PassiveQuotingEngine {
 
   public stop(): void {
     if (this.timer) clearInterval(this.timer);
+    if (this.orphanTimer) clearInterval(this.orphanTimer);
     if (this.wsReconnectTimer) clearTimeout(this.wsReconnectTimer);
     if (this.wsPingTimer) clearInterval(this.wsPingTimer);
     if (this.ws) this.ws.close();
 
     this.timer = null;
+    this.orphanTimer = null;
     this.wsReconnectTimer = null;
     this.wsPingTimer = null;
     this.ws = null;
     this.subscribedAssets.clear();
     console.log('PASSIVE_MM', '🛑 Passive Quoting Engine parado.');
+  }
+
+  public async checkOrphanTakeProfit(): Promise<void> {
+    const config = this.currentConfig;
+    if (!config?.enabled || !config.orphanTakeProfitEnabled) return;
+    if (this.isCheckingOrphans) return;
+
+    this.isCheckingOrphans = true;
+
+    try {
+      const minAgeMs = config.orphanTakeProfitAfterMs ?? 2 * 60 * 60 * 1000;
+      const minProfitPct = config.orphanMinProfitPct ?? 0.02;
+      const minOrderShares = Math.max(5, config.minOrderShares ?? 5);
+      const now = Date.now();
+
+      for (const inv of this.inventories.values()) {
+        const diff = Number((inv.yesShares - inv.noShares).toFixed(4));
+        if (Math.abs(diff) < minOrderShares) continue;
+
+        const outcome: 'Yes' | 'No' = diff > 0 ? 'Yes' : 'No';
+        const orphanShares = Number(Math.abs(diff).toFixed(4));
+        const key = `${inv.slug}-${outcome}`;
+        if (this.closingOrphans.has(key)) continue;
+
+        const sideShares = outcome === 'Yes' ? inv.yesShares : inv.noShares;
+        const sideCostUsd = outcome === 'Yes' ? inv.yesCostUsd : inv.noCostUsd;
+        const openedAt = outcome === 'Yes' ? (inv.yesOpenedAt ?? 0) : (inv.noOpenedAt ?? 0);
+        const tokenId =
+          outcome === 'Yes'
+            ? inv.yesTokenId ?? this.candidates.get(inv.slug)?.yesTokenId ?? this.findTokenIdFromHistory(inv.slug, 'Yes')
+            : inv.noTokenId ?? this.candidates.get(inv.slug)?.noTokenId ?? this.findTokenIdFromHistory(inv.slug, 'No');
+
+        if (!tokenId || sideShares <= 0 || sideCostUsd <= 0 || openedAt <= 0) continue;
+        if (now - openedAt < minAgeMs) continue;
+
+        const avgEntryPrice = Number((sideCostUsd / sideShares).toFixed(4));
+        const bestBid = await this.getLiveBestBid(tokenId, config.wsMaxStaleMs ?? 15_000);
+        if (!bestBid || bestBid <= 0) continue;
+
+        const targetPrice = Number((avgEntryPrice * (1 + minProfitPct)).toFixed(4));
+        if (bestBid < targetPrice) continue;
+
+        this.closingOrphans.add(key);
+
+        try {
+          console.log(
+            'PASSIVE_MM',
+            `🎯 [ORPHAN TP] ${inv.slug} (${outcome}) | ${orphanShares} sh | Entrada: $${avgEntryPrice.toFixed(4)} -> Bid: $${bestBid.toFixed(4)}`
+          );
+
+          // Cancela qualquer ordem OPEN pendente no mesmo mercado antes de liquidar a perna órfã
+          await this.cancelOpenOrdersForSlug(inv.slug, 'Fecho antecipado de perna órfã lucrativa');
+
+          const costUsd = Number((orphanShares * avgEntryPrice).toFixed(4));
+          const payoutUsd = Number((orphanShares * bestBid).toFixed(4));
+          const netProfit = Number((payoutUsd - costUsd).toFixed(4));
+
+          const txHash = await this.executeImmediateSell({
+            slug: inv.slug,
+            outcome,
+            tokenId,
+            shares: orphanShares,
+            minPrice: bestBid,
+          });
+
+          if (outcome === 'Yes') {
+            inv.yesShares = Math.max(0, Number((inv.yesShares - orphanShares).toFixed(4)));
+            inv.yesCostUsd =
+              inv.yesShares <= 1e-4 ? 0 : Math.max(0, Number((inv.yesCostUsd - costUsd).toFixed(4)));
+            if (inv.yesShares <= 1e-4) inv.yesOpenedAt = undefined;
+          } else {
+            inv.noShares = Math.max(0, Number((inv.noShares - orphanShares).toFixed(4)));
+            inv.noCostUsd =
+              inv.noShares <= 1e-4 ? 0 : Math.max(0, Number((inv.noCostUsd - costUsd).toFixed(4)));
+            if (inv.noShares <= 1e-4) inv.noOpenedAt = undefined;
+          }
+
+          await config.onOrphanClosed?.({
+            slug: inv.slug,
+            outcome,
+            tokenId,
+            shares: orphanShares,
+            avgEntryPrice,
+            exitPrice: bestBid,
+            costUsd,
+            payoutUsd,
+            netProfit,
+            txHash,
+          });
+        } catch (err) {
+          console.warn(
+            'PASSIVE_MM',
+            `⚠️ [ORPHAN TP] Falha ao fechar ${inv.slug} (${outcome}): ${err instanceof Error ? err.message : String(err)}`
+          );
+        } finally {
+          this.closingOrphans.delete(key);
+        }
+      }
+    } finally {
+      this.isCheckingOrphans = false;
+    }
+  }
+
+  private async executeImmediateSell(params: {
+    slug: string;
+    outcome: 'Yes' | 'No';
+    tokenId: string;
+    shares: number;
+    minPrice: number;
+  }): Promise<string | undefined> {
+    const { tokenId, shares, minPrice } = params;
+    const isDryRun = this.currentConfig?.dryRun ?? true;
+
+    if (isDryRun) {
+      return undefined;
+    }
+
+    if (this.orderbookService?.getOrderBook) {
+      const book = await this.orderbookService.getOrderBook(tokenId);
+      const bids = Array.isArray(book?.bids) ? book!.bids : [];
+      const availableAtMin = bids
+        .filter((b) => Number(b.price) >= minPrice)
+        .reduce((acc, b) => acc + Number(b.size), 0);
+
+      if (availableAtMin < shares) {
+        throw new Error(
+          `Liquidez insuficiente no bid >= $${minPrice.toFixed(4)} (${availableAtMin} sh < ${shares} sh)`
+        );
+      }
+    }
+
+    if (this.tradingService?.createLimitOrder) {
+      const res = await this.tradingService.createLimitOrder({
+        tokenId,
+        side: 'SELL',
+        price: minPrice,
+        size: shares,
+        orderType: 'FOK',
+      });
+
+      if (!res.success) {
+        throw new Error(res.errorMsg ?? 'Falha na venda FOK de perna órfã');
+      }
+
+      return res.txHash ?? res.orderId;
+    }
+
+    if (this.tradingService?.createMarketOrder) {
+      const res = await this.tradingService.createMarketOrder({
+        tokenId,
+        side: 'SELL',
+        amount: shares,
+      });
+
+      if (!res.success) {
+        throw new Error(res.errorMsg ?? 'Falha na venda market de perna órfã');
+      }
+
+      return res.txHash;
+    }
+
+    throw new Error('tradingService sem método de venda imediata disponível');
+  }
+
+  public async cancelOpenOrdersForSlug(slug: string, reason = 'Cancelamento em lote por slug'): Promise<void> {
+    const openForSlug = Array.from(this.orders.values()).filter(
+      (o) => o.slug === slug && o.status === 'OPEN'
+    );
+    for (const order of openForSlug) {
+      await this.cancelOrder(order, reason);
+    }
+  }
+
+  private async getLiveBestBid(tokenId: string, maxStaleMs: number): Promise<number | null> {
+    const cached = this.bookCache.get(tokenId);
+    if (cached?.bestBid !== undefined && Date.now() - cached.updatedAt <= maxStaleMs) {
+      return cached.bestBid;
+    }
+
+    if (this.orderbookService?.getBestBidPrice) {
+      const bid = await this.orderbookService.getBestBidPrice(tokenId);
+      if (bid !== null && bid > 0) {
+        this.bookCache.set(tokenId, {
+          ...(this.bookCache.get(tokenId) ?? {}),
+          bestBid: bid,
+          updatedAt: Date.now(),
+        });
+        return bid;
+      }
+    }
+
+    return null;
   }
 
   public async simulateCompletePair(targetSlug?: string): Promise<void> {
@@ -770,9 +1006,10 @@ export class PassiveQuotingEngine {
         await this.syncLiveOrders();
       }
 
-      // 1. Avaliar fills simulados (DRY_RUN), órfãs antigas e movimento adverso em ordens OPEN
+      // 1. Avaliar fills simulados (DRY_RUN), ordens OPEN órfãs antigas e movimento adverso
       for (const order of this.orders.values()) {
         if (order.status !== 'OPEN' || this.evaluatingOrderIds.has(order.id)) continue;
+        if (this.closingOrphans.has(`${order.slug}-${order.outcome}`)) continue;
 
         const market = this.candidates.get(order.slug);
         if (!market) continue;
@@ -828,6 +1065,8 @@ export class PassiveQuotingEngine {
 
         const missingSide: 'BUY_YES' | 'BUY_NO' = diff > 0 ? 'BUY_NO' : 'BUY_YES';
         const missingOutcome: 'Yes' | 'No' = missingSide === 'BUY_YES' ? 'Yes' : 'No';
+        if (this.closingOrphans.has(`${inv.slug}-${missingOutcome === 'Yes' ? 'No' : 'Yes'}`)) continue;
+
         const missingShares = Math.floor(Math.abs(diff));
         if (missingShares < minOrderShares) continue;
 
@@ -856,8 +1095,8 @@ export class PassiveQuotingEngine {
               ? this.roundPrice(1 - market.bestBid)
               : undefined;
 
-        const quotePrice = this.roundPrice(cachedAsk ?? fallbackAsk ?? 0);
-        if (quotePrice <= 0.02 || quotePrice >= 0.98) continue;
+        const rawQuotePrice = this.roundPrice(cachedAsk ?? fallbackAsk ?? 0);
+        if (rawQuotePrice <= 0.02 || rawQuotePrice >= 0.98) continue;
 
         let avgFilledPrice = 0;
         if (missingSide === 'BUY_NO' && inv.yesShares > 0) {
@@ -866,8 +1105,24 @@ export class PassiveQuotingEngine {
           avgFilledPrice = inv.noCostUsd / inv.noShares;
         }
 
-        if (avgFilledPrice > 0 && Number((avgFilledPrice + quotePrice).toFixed(4)) > maxCombinedPrice) {
-          continue;
+        let quotePrice = rawQuotePrice;
+        if (avgFilledPrice > 0) {
+          const maxAllowedLegPrice = this.roundPrice(maxCombinedPrice - avgFilledPrice);
+          if (maxAllowedLegPrice < minQuotePrice) {
+            console.log(
+              'PASSIVE_MM',
+              `⏭️ [SKIP_COMBINED_PRICE] ${inv.slug}: avgFilled=$${avgFilledPrice.toFixed(3)} + minQuote=$${minQuotePrice.toFixed(3)} > maxCombined=$${maxCombinedPrice.toFixed(3)}`
+            );
+            continue;
+          }
+          quotePrice = Math.min(rawQuotePrice, maxAllowedLegPrice);
+          if (Number((avgFilledPrice + quotePrice).toFixed(4)) > maxCombinedPrice) {
+            console.log(
+              'PASSIVE_MM',
+              `⏭️ [SKIP_COMBINED_PRICE] ${inv.slug}: $${avgFilledPrice.toFixed(3)} + $${quotePrice.toFixed(3)} > $${maxCombinedPrice.toFixed(3)}`
+            );
+            continue;
+          }
         }
 
         const placed = await this.placeQuoteOrder({
@@ -919,7 +1174,6 @@ export class PassiveQuotingEngine {
         if (market.yesTokenId) inv.yesTokenId = market.yesTokenId;
         if (market.noTokenId) inv.noTokenId = market.noTokenId;
 
-        // Nunca abrir novas ordens se já existem shares em inventário neste mercado
         if (inv.yesShares > 1e-4 || inv.noShares > 1e-4) {
           continue;
         }
@@ -1278,9 +1532,11 @@ export class PassiveQuotingEngine {
     if (market?.noTokenId) inv.noTokenId = market.noTokenId;
 
     if (order.side === 'BUY_YES') {
+      if (inv.yesShares <= 1e-4) inv.yesOpenedAt = order.filledAt;
       inv.yesShares = Number((inv.yesShares + shares).toFixed(4));
       inv.yesCostUsd = Number((inv.yesCostUsd + costUsd).toFixed(4));
     } else {
+      if (inv.noShares <= 1e-4) inv.noOpenedAt = order.filledAt;
       inv.noShares = Number((inv.noShares + shares).toFixed(4));
       inv.noCostUsd = Number((inv.noCostUsd + costUsd).toFixed(4));
     }
@@ -1305,6 +1561,9 @@ export class PassiveQuotingEngine {
         inv.noShares <= 1e-4
           ? 0
           : Math.max(0, Number((inv.noCostUsd - matchedShares * avgNoPrice).toFixed(4)));
+      if (inv.yesShares <= 1e-4) inv.yesOpenedAt = undefined;
+      if (inv.noShares <= 1e-4) inv.noOpenedAt = undefined;
+
       inv.completedPairs = Number((inv.completedPairs + matchedShares).toFixed(4));
       inv.realizedPairPnlUsd = Number((inv.realizedPairPnlUsd + pairPnl).toFixed(4));
 
@@ -1423,9 +1682,11 @@ export class PassiveQuotingEngine {
               const inv = this.getOrCreateInventory(order.slug);
               const deltaCost = Number((deltaFilled * order.price).toFixed(4));
               if (order.side === 'BUY_YES') {
+                if (inv.yesShares <= 1e-4) inv.yesOpenedAt = Date.now();
                 inv.yesShares = Number((inv.yesShares + deltaFilled).toFixed(4));
                 inv.yesCostUsd = Number((inv.yesCostUsd + deltaCost).toFixed(4));
               } else {
+                if (inv.noShares <= 1e-4) inv.noOpenedAt = Date.now();
                 inv.noShares = Number((inv.noShares + deltaFilled).toFixed(4));
                 inv.noCostUsd = Number((inv.noCostUsd + deltaCost).toFixed(4));
               }
@@ -1588,19 +1849,23 @@ export class PassiveQuotingEngine {
         if (!slug || shares <= 0) continue;
         activeMmSlugs.add(slug);
 
-        const alreadyFilled = Array.from(this.orders.values()).some(
-          (o) => o.status === 'FILLED' && o.slug === slug && o.outcome === outcome
-        );
-        if (alreadyFilled) continue;
-
         const inv = this.getOrCreateInventory(slug);
-        const costUsd = Number((shares * avgPrice).toFixed(4));
+        const existingSideShares = outcome === 'Yes' ? inv.yesShares : inv.noShares;
+        if (existingSideShares >= shares - 1e-4) {
+          continue;
+        }
+
+        const missingSharesToSync = Number((shares - existingSideShares).toFixed(4));
+        const costUsd = Number((missingSharesToSync * avgPrice).toFixed(4));
+        const openedAt = Number(pos?.openedAt ?? pos?.timestamp ?? Date.now());
 
         if (outcome === 'Yes') {
-          inv.yesShares = Number((inv.yesShares + shares).toFixed(4));
+          if (!inv.yesOpenedAt) inv.yesOpenedAt = openedAt;
+          inv.yesShares = Number((inv.yesShares + missingSharesToSync).toFixed(4));
           inv.yesCostUsd = Number((inv.yesCostUsd + costUsd).toFixed(4));
         } else {
-          inv.noShares = Number((inv.noShares + shares).toFixed(4));
+          if (!inv.noOpenedAt) inv.noOpenedAt = openedAt;
+          inv.noShares = Number((inv.noShares + missingSharesToSync).toFixed(4));
           inv.noCostUsd = Number((inv.noCostUsd + costUsd).toFixed(4));
         }
 
@@ -1613,20 +1878,19 @@ export class PassiveQuotingEngine {
           tokenId: String(pos?.tokenId ?? pos?.asset ?? ''),
           price: avgPrice,
           sizeUsd: costUsd,
-          shares,
-          createdAt: Number(pos?.timestamp ?? Date.now()),
-          filledAt: Number(pos?.timestamp ?? Date.now()),
+          shares: missingSharesToSync,
+          createdAt: openedAt,
+          filledAt: openedAt,
           status: 'FILLED',
         });
 
         console.log(
           'PASSIVE_MM',
-          `♻️ Rehidratada posição FILLED: ${slug} [${outcome} ${shares.toFixed(2)} @ $${avgPrice.toFixed(3)}]`
+          `♻️ Rehidratada posição FILLED: ${slug} [${outcome} ${missingSharesToSync.toFixed(2)} @ $${avgPrice.toFixed(3)}]`
         );
       }
     }
 
-    // Limpa inventários em memória de posições já fechadas ou fundidas externamente
     if (!(config.dryRun ?? true) && positionsMap !== null) {
       for (const [slug, inv] of this.inventories.entries()) {
         if ((inv.yesShares > 1e-4 || inv.noShares > 1e-4) && !activeMmSlugs.has(slug)) {
@@ -1634,6 +1898,8 @@ export class PassiveQuotingEngine {
           inv.noShares = 0;
           inv.yesCostUsd = 0;
           inv.noCostUsd = 0;
+          inv.yesOpenedAt = undefined;
+          inv.noOpenedAt = undefined;
           console.log(
             'PASSIVE_MM',
             `🧹 Inventário limpo para ${slug}: posição já não existe na carteira.`
