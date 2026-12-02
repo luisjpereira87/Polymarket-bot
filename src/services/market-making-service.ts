@@ -469,13 +469,21 @@ export class PassiveQuotingEngine {
         side: 'BUY' | 'SELL';
         price: number;
         size: number;
-        orderType?: 'GTC' | 'GTD' | 'FOK' | 'FAK';
+        orderType?: 'GTC' | 'GTD';
       }) => Promise<{ success: boolean; orderId?: string; txHash?: string; errorMsg?: string }>;
       createMarketOrder?: (params: {
         tokenId: string;
         side: 'BUY' | 'SELL';
         amount: number;
-      }) => Promise<{ success: boolean; txHash?: string; errorMsg?: string }>;
+        price?: number;
+        orderType?: 'FOK' | 'FAK';
+      }) => Promise<{
+        success: boolean;
+        orderId?: string;
+        transactionHashes?: string[];
+        txHash?: string;
+        errorMsg?: string;
+      }>;
       getOrder?: (orderId: string) => Promise<{
         id: string;
         status: string;
@@ -706,12 +714,12 @@ export class PassiveQuotingEngine {
       }
     }
 
-    if (this.tradingService?.createLimitOrder) {
-      const res = await this.tradingService.createLimitOrder({
+    if (this.tradingService?.createMarketOrder) {
+      const res = await this.tradingService.createMarketOrder({
         tokenId,
         side: 'SELL',
+        amount: shares,
         price: minPrice,
-        size: shares,
         orderType: 'FOK',
       });
 
@@ -719,7 +727,7 @@ export class PassiveQuotingEngine {
         throw new Error(res.errorMsg ?? 'Falha na venda FOK de perna órfã');
       }
 
-      return res.txHash ?? res.orderId;
+      return res.transactionHashes?.[0] ?? res.txHash;
     }
 
     if (this.tradingService?.createMarketOrder) {
