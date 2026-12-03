@@ -453,6 +453,7 @@ export class PassiveQuotingEngine {
   private hasRehydratedOpenOrders = false;
   private recentMergeAt = new Map<string, number>();
   private readonly postMergeCooldownMs = 5_000;
+  private orphanTimeoutLoggedAt = new Map<string, number>();
 
   constructor(
     private readonly orderbookService?: {
@@ -600,7 +601,11 @@ export class PassiveQuotingEngine {
 
       for (const inv of this.inventories.values()) {
         const diff = Number((inv.yesShares - inv.noShares).toFixed(4));
-        if (Math.abs(diff) < minOrderShares) continue;
+        if (Math.abs(diff) < minOrderShares) {
+          this.orphanTimeoutLoggedAt.delete(`${inv.slug}-Yes`);
+          this.orphanTimeoutLoggedAt.delete(`${inv.slug}-No`);
+          continue;
+        }
 
         const outcome: 'Yes' | 'No' = diff > 0 ? 'Yes' : 'No';
         const orphanShares = Number(Math.abs(diff).toFixed(4));
@@ -616,21 +621,38 @@ export class PassiveQuotingEngine {
             : inv.noTokenId ?? this.candidates.get(inv.slug)?.noTokenId ?? this.findTokenIdFromHistory(inv.slug, 'No');
 
         if (!tokenId || sideShares <= 0 || sideCostUsd <= 0 || openedAt <= 0) continue;
-        if (now - openedAt < minAgeMs) continue;
+
+        const ageMs = now - openedAt;
+        if (ageMs < minAgeMs) continue;
 
         const avgEntryPrice = Number((sideCostUsd / sideShares).toFixed(4));
         const bestBid = await this.getLiveBestBid(tokenId, config.wsMaxStaleMs ?? 15_000);
         if (!bestBid || bestBid <= 0) continue;
 
+        const pnlUsd = Number(((bestBid - avgEntryPrice) * orphanShares).toFixed(4));
+        const pnlPct = avgEntryPrice > 0 ? ((bestBid - avgEntryPrice) / avgEntryPrice) * 100 : 0;
+        const sign = pnlUsd >= 0 ? '+' : '-';
+        const ageHours = (ageMs / (60 * 60 * 1000)).toFixed(1);
+
         const targetPrice = Number((avgEntryPrice * (1 + minProfitPct)).toFixed(4));
-        if (bestBid < targetPrice) continue;
+        if (bestBid < targetPrice) {
+          const lastLogged = this.orphanTimeoutLoggedAt.get(key) ?? 0;
+          if (now - lastLogged >= 30 * 60 * 1000) {
+            this.orphanTimeoutLoggedAt.set(key, now);
+            console.log(
+              'PASSIVE_MM',
+              `⏳ [ORPHAN TP] ${inv.slug} (${outcome}) ultrapassou ${ageHours}h | Entrada: $${avgEntryPrice.toFixed(4)} -> Bid: $${bestBid.toFixed(4)} | PnL: ${sign}$${Math.abs(pnlUsd).toFixed(4)} (${sign}${Math.abs(pnlPct).toFixed(2)}%) [alvo: $${targetPrice.toFixed(4)}]`
+            );
+          }
+          continue;
+        }
 
         this.closingOrphans.add(key);
 
         try {
           console.log(
             'PASSIVE_MM',
-            `🎯 [ORPHAN TP] ${inv.slug} (${outcome}) | ${orphanShares} sh | Entrada: $${avgEntryPrice.toFixed(4)} -> Bid: $${bestBid.toFixed(4)}`
+            `🎯 [ORPHAN TP] ${inv.slug} (${outcome}) há ${ageHours}h | ${orphanShares} sh | Entrada: $${avgEntryPrice.toFixed(4)} -> Bid: $${bestBid.toFixed(4)} | PnL: ${sign}$${Math.abs(pnlUsd).toFixed(4)} (${sign}${Math.abs(pnlPct).toFixed(2)}%)`
           );
 
           // Cancela qualquer ordem OPEN pendente no mesmo mercado antes de liquidar a perna órfã
@@ -659,6 +681,8 @@ export class PassiveQuotingEngine {
               inv.noShares <= 1e-4 ? 0 : Math.max(0, Number((inv.noCostUsd - costUsd).toFixed(4)));
             if (inv.noShares <= 1e-4) inv.noOpenedAt = undefined;
           }
+
+          this.orphanTimeoutLoggedAt.delete(key);
 
           await config.onOrphanClosed?.({
             slug: inv.slug,
