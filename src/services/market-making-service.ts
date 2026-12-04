@@ -1285,7 +1285,12 @@ export class PassiveQuotingEngine {
 
         if (!tokenId) continue;
 
-        const cachedAsk = this.bookCache.get(tokenId)?.bestAsk;
+        const wsMaxStaleMs = config.wsMaxStaleMs ?? 15_000;
+        const cachedEntry = this.bookCache.get(tokenId);
+        const cachedAsk =
+          cachedEntry?.bestAsk !== undefined && Date.now() - cachedEntry.updatedAt <= wsMaxStaleMs
+            ? cachedEntry.bestAsk
+            : undefined;
         let liveRestAsk: number | undefined;
 
         if (cachedAsk === undefined && this.orderbookService?.getBestAskPrice) {
@@ -1293,7 +1298,7 @@ export class PassiveQuotingEngine {
           if (typeof fetchedAsk === 'number' && fetchedAsk > 0 && fetchedAsk < 1) {
             liveRestAsk = fetchedAsk;
             this.bookCache.set(tokenId, {
-              ...(this.bookCache.get(tokenId) ?? {}),
+              ...(cachedEntry ?? {}),
               bestAsk: fetchedAsk,
               updatedAt: Date.now(),
             });
@@ -2063,6 +2068,17 @@ export class PassiveQuotingEngine {
         activeMmSlugs.add(slug);
 
         const inv = this.getOrCreateInventory(slug);
+
+        const resolvedTokenId =
+          String(pos?.tokenId ?? pos?.asset ?? '').trim() ||
+          (outcome === 'Yes'
+            ? this.candidates.get(slug)?.yesTokenId ?? this.findTokenIdFromHistory(slug, 'Yes') ?? ''
+            : this.candidates.get(slug)?.noTokenId ?? this.findTokenIdFromHistory(slug, 'No') ?? '');
+
+        if (resolvedTokenId) {
+          if (outcome === 'Yes' && !inv.yesTokenId) inv.yesTokenId = resolvedTokenId;
+          if (outcome === 'No' && !inv.noTokenId) inv.noTokenId = resolvedTokenId;
+        }
 
         const tokenId = String(pos?.tokenId ?? pos?.asset ?? '');
         if (tokenId) {
