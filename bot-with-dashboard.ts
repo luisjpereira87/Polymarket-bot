@@ -165,7 +165,7 @@ let CONFIG = {
     minOrderUsd: 1.05,
     topN: 25,
 
-    maxActiveMarkets: 1,          // Começa com 1 mercado em LIVE
+    maxActiveMarkets: 3,          // Começa com 1 mercado em LIVE
     maxInventoryUsdPerSide: 5.0,
     minSeenCount: 3,
     maxTotalDrift: 0.04,
@@ -174,7 +174,7 @@ let CONFIG = {
     minTradeValueUSD: 5.0,
     minTradeSize: 5.0,            // ~$4.40–$4.95 para 5 shares por perna
     maxTradeSize: 5.5,
-    capitalPercentage: 0.05,
+    capitalPercentage: 0.25,
     maxSizePerTrade: 5.5,
 
     orphanTakeProfitEnabled: true,
