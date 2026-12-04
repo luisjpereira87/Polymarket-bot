@@ -361,9 +361,12 @@ export interface PassiveQuotingConfig {
   wsMarketUrl?: string;
   wsMaxStaleMs?: number;
   orphanTakeProfitEnabled?: boolean;
+  orphanStopLossEnabled?: boolean;
   orphanTakeProfitAfterMs?: number;
   orphanMinProfitPct?: number;
   orphanCheckIntervalMs?: number;
+  stopLossBeforeResolutionMs?: number;
+  orphanStopLossPct?: number;
   onOrphanClosed?: (event: OrphanClosedEvent) => Promise<void> | void;
   amount: () => number;
   isCanTrade?: () => boolean;
@@ -561,7 +564,7 @@ export class PassiveQuotingEngine {
         `🎯 Monitor de pernas órfãs ativo fora do executeTick (intervalo: ${Math.round(orphanIntervalMs / 1000)}s)`
       );
       this.orphanTimer = setInterval(() => {
-        void this.checkOrphanTakeProfit();
+        void this.checkOrphans();
       }, orphanIntervalMs);
     }
 
@@ -700,6 +703,164 @@ export class PassiveQuotingEngine {
           console.warn(
             'PASSIVE_MM',
             `⚠️ [ORPHAN TP] Falha ao fechar ${inv.slug} (${outcome}): ${err instanceof Error ? err.message : String(err)}`
+          );
+        } finally {
+          this.closingOrphans.delete(key);
+        }
+      }
+    } finally {
+      this.isCheckingOrphans = false;
+    }
+  }
+
+  public async checkOrphans(): Promise<void> {
+    const config = this.currentConfig;
+    if (!config?.enabled) return;
+    if (!config.orphanTakeProfitEnabled && !config.orphanStopLossEnabled) return;
+    if (this.isCheckingOrphans) return;
+
+    this.isCheckingOrphans = true;
+
+    try {
+      const minAgeMs = config.orphanTakeProfitAfterMs ?? 2 * 60 * 60 * 1000;
+      const minProfitPct = config.orphanMinProfitPct ?? 0.02;
+      const slBeforeResolutionMs = config.stopLossBeforeResolutionMs ?? 2 * 60 * 60 * 1000;
+      const maxLossPct = Math.abs(config.orphanStopLossPct ?? 0.15);
+      const minOrderShares = Math.max(5, config.minOrderShares ?? 5);
+      const now = Date.now();
+
+      for (const inv of this.inventories.values()) {
+        const diff = Number((inv.yesShares - inv.noShares).toFixed(4));
+        if (Math.abs(diff) < minOrderShares) {
+          this.orphanTimeoutLoggedAt.delete(`${inv.slug}-Yes`);
+          this.orphanTimeoutLoggedAt.delete(`${inv.slug}-No`);
+          continue;
+        }
+
+        const outcome: 'Yes' | 'No' = diff > 0 ? 'Yes' : 'No';
+        const orphanShares = Number(Math.abs(diff).toFixed(4));
+        const key = `${inv.slug}-${outcome}`;
+        if (this.closingOrphans.has(key)) continue;
+
+        const sideShares = outcome === 'Yes' ? inv.yesShares : inv.noShares;
+        const sideCostUsd = outcome === 'Yes' ? inv.yesCostUsd : inv.noCostUsd;
+        const openedAt = outcome === 'Yes' ? (inv.yesOpenedAt ?? 0) : (inv.noOpenedAt ?? 0);
+        const candidate = this.candidates.get(inv.slug);
+        const tokenId =
+          outcome === 'Yes'
+            ? inv.yesTokenId ?? candidate?.yesTokenId ?? this.findTokenIdFromHistory(inv.slug, 'Yes')
+            : inv.noTokenId ?? candidate?.noTokenId ?? this.findTokenIdFromHistory(inv.slug, 'No');
+
+        if (!tokenId || sideShares <= 0 || sideCostUsd <= 0) continue;
+
+        const avgEntryPrice = Number((sideCostUsd / sideShares).toFixed(4));
+        const bestBid = await this.getLiveBestBid(tokenId, config.wsMaxStaleMs ?? 15_000);
+        if (!bestBid || bestBid <= 0) continue;
+
+        const pnlUsd = Number(((bestBid - avgEntryPrice) * orphanShares).toFixed(4));
+        const pnlPct = avgEntryPrice > 0 ? ((bestBid - avgEntryPrice) / avgEntryPrice) * 100 : 0;
+        const sign = pnlUsd >= 0 ? '+' : '-';
+
+        let exitReason: 'TP' | 'SL' | null = null;
+        let logPrefix = '';
+        let cancelReason = '';
+
+        // 1. Avalia Take-Profit se ativo e dentro da idade mínima
+        if (config.orphanTakeProfitEnabled && openedAt > 0 && now - openedAt >= minAgeMs) {
+          const targetPrice = Number((avgEntryPrice * (1 + minProfitPct)).toFixed(4));
+          const ageHours = ((now - openedAt) / (60 * 60 * 1000)).toFixed(1);
+
+          if (bestBid >= targetPrice) {
+            exitReason = 'TP';
+            logPrefix = `🎯 [ORPHAN TP] ${inv.slug} (${outcome}) há ${ageHours}h`;
+            cancelReason = 'Fecho antecipado de perna órfã lucrativa';
+          } else {
+            const lastLogged = this.orphanTimeoutLoggedAt.get(key) ?? 0;
+            if (now - lastLogged >= 30 * 60 * 1000) {
+              this.orphanTimeoutLoggedAt.set(key, now);
+              console.log(
+                'PASSIVE_MM',
+                `⏳ [ORPHAN TP] ${inv.slug} (${outcome}) ultrapassou ${ageHours}h | Entrada: $${avgEntryPrice.toFixed(4)} -> Bid: $${bestBid.toFixed(4)} | PnL: ${sign}$${Math.abs(pnlUsd).toFixed(4)} (${sign}${Math.abs(pnlPct).toFixed(2)}%) [alvo: $${targetPrice.toFixed(4)}]`
+              );
+            }
+          }
+        }
+
+        // 2. Se não fechou por TP, avalia Stop-Loss na proximidade da resolução
+        if (!exitReason && config.orphanStopLossEnabled) {
+          const rawEnd = candidate?.endDate;
+          const endTs =
+            typeof rawEnd === 'number'
+              ? rawEnd
+              : typeof rawEnd === 'string'
+                ? Date.parse(rawEnd)
+                : 0;
+          const timeLeftMs = endTs - now;
+          const nearResolution = typeof endTs === 'number' && endTs > 0 && timeLeftMs > 0 && timeLeftMs <= slBeforeResolutionMs;
+          const lossPct = avgEntryPrice > 0 ? (avgEntryPrice - bestBid) / avgEntryPrice : 0;
+
+          if (nearResolution && lossPct >= maxLossPct) {
+            const minsLeft = Math.max(0, Math.round((endTs - now) / 60_000));
+            exitReason = 'SL';
+            logPrefix = `🛑 [ORPHAN SL] ${inv.slug} (${outcome}) a ${minsLeft}m da resolução`;
+            cancelReason = 'Stop-loss de perna órfã perto da resolução';
+          }
+        }
+
+        if (!exitReason) continue;
+
+        this.closingOrphans.add(key);
+
+        try {
+          console.log(
+            'PASSIVE_MM',
+            `${logPrefix} | ${orphanShares} sh | Entrada: $${avgEntryPrice.toFixed(4)} -> Bid: $${bestBid.toFixed(4)} | PnL: ${sign}$${Math.abs(pnlUsd).toFixed(4)} (${sign}${Math.abs(pnlPct).toFixed(2)}%)`
+          );
+
+          await this.cancelOpenOrdersForSlug(inv.slug, cancelReason);
+
+          const costUsd = Number((orphanShares * avgEntryPrice).toFixed(4));
+          const payoutUsd = Number((orphanShares * bestBid).toFixed(4));
+          const netProfit = Number((payoutUsd - costUsd).toFixed(4));
+
+          const txHash = await this.executeImmediateSell({
+            slug: inv.slug,
+            outcome,
+            tokenId,
+            shares: orphanShares,
+            minPrice: bestBid,
+          });
+
+          if (outcome === 'Yes') {
+            inv.yesShares = Math.max(0, Number((inv.yesShares - orphanShares).toFixed(4)));
+            inv.yesCostUsd =
+              inv.yesShares <= 1e-4 ? 0 : Math.max(0, Number((inv.yesCostUsd - costUsd).toFixed(4)));
+            if (inv.yesShares <= 1e-4) inv.yesOpenedAt = undefined;
+          } else {
+            inv.noShares = Math.max(0, Number((inv.noShares - orphanShares).toFixed(4)));
+            inv.noCostUsd =
+              inv.noShares <= 1e-4 ? 0 : Math.max(0, Number((inv.noCostUsd - costUsd).toFixed(4)));
+            if (inv.noShares <= 1e-4) inv.noOpenedAt = undefined;
+          }
+
+          this.orphanTimeoutLoggedAt.delete(key);
+
+          await config.onOrphanClosed?.({
+            slug: inv.slug,
+            outcome,
+            tokenId,
+            shares: orphanShares,
+            avgEntryPrice,
+            exitPrice: bestBid,
+            costUsd,
+            payoutUsd,
+            netProfit,
+            txHash,
+          });
+        } catch (err) {
+          console.warn(
+            'PASSIVE_MM',
+            `⚠️ [ORPHAN ${exitReason}] Falha ao fechar ${inv.slug} (${outcome}): ${err instanceof Error ? err.message : String(err)}`
           );
         } finally {
           this.closingOrphans.delete(key);

@@ -181,6 +181,9 @@ let CONFIG = {
     orphanTakeProfitAfterMs: 4 * 60 * 60 * 1000,
     orphanMinProfitPct: 0.10,
     orphanCheckIntervalMs: 60_000,
+
+    stopLossBeforeResolutionMs: 2 * 60 * 60 * 1000,
+    orphanStopLossPct: 0.15,
   },
 
   dryRun: process.env.DRY_RUN !== 'false',
@@ -1719,6 +1722,9 @@ async function setupMarketMaking(sdk: PolymarketSDK) {
       orphanTakeProfitAfterMs: CONFIG.passiveMarketMaking.orphanTakeProfitAfterMs ?? 2 * 60 * 60 * 1000,
       orphanMinProfitPct: CONFIG.passiveMarketMaking.orphanMinProfitPct ?? 0.02,
       orphanCheckIntervalMs: CONFIG.passiveMarketMaking.orphanCheckIntervalMs ?? 60_000,
+      stopLossBeforeResolutionMs: CONFIG.passiveMarketMaking.stopLossBeforeResolutionMs ?? 2 * 60 * 60 * 1000,
+      orphanStopLossPct: CONFIG.passiveMarketMaking.orphanStopLossPct ?? 0.15,
+
       onOrphanClosed: async (ev) => {
         const posKey = buildPositionKey(ev.slug, ev.outcome);
         const existingPos = realPositions.get(posKey) as any;
