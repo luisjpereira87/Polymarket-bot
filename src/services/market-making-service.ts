@@ -1996,13 +1996,19 @@ export class PassiveQuotingEngine {
     const openDetails = openOrders.map((o) => {
       const outcome = o.outcome.toUpperCase();
       const wsAsk = this.bookCache.get(o.tokenId)?.bestAsk;
+      // Dentro de openDetails:
+      const tok = o.tokenId ? o.tokenId.slice(-8) : 'none';
+      const entry = this.bookCache.get(o.tokenId);
+      const askStr = typeof entry?.bestAsk === 'number' && entry.bestAsk > 0 ? `$${entry.bestAsk.toFixed(3)}` : 'N/A';
+      const bidStr = typeof entry?.bestBid === 'number' && entry.bestBid > 0 ? `$${entry.bestBid.toFixed(3)}` : 'N/A';
 
       if (typeof wsAsk === 'number' && wsAsk > 0) {
         const diff = wsAsk - o.price;
         return `${o.slug} [${outcome} ${o.shares.toFixed(1)} @ $${o.price.toFixed(3)} | WS ask: $${wsAsk.toFixed(3)} (dif: $${diff.toFixed(3)})]`;
       }
 
-      return `${o.slug} [${outcome} ${o.shares.toFixed(1)} @ $${o.price.toFixed(3)} | WS ask: N/A]`;
+      //return `${o.slug} [${outcome} ${o.shares.toFixed(1)} @ $${o.price.toFixed(3)} | WS ask: N/A]`;
+      return `${o.slug} [${outcome} ${o.shares.toFixed(1)} @ $${o.price.toFixed(3)} | tok:${tok} | WS bid/ask: ${bidStr}/${askStr}]`;
     });
 
     const pendingDetails: string[] = [];
@@ -2025,8 +2031,12 @@ export class PassiveQuotingEngine {
       const orderStr = openLeg ? `$${openLeg.price.toFixed(3)}` : 'sem ordem';
       const askStr = typeof wsAsk === 'number' && wsAsk > 0 ? `$${wsAsk.toFixed(3)}` : 'N/A';
 
+      const tok = tokenId ? tokenId.slice(-8) : 'none';
+      const entry = tokenId ? this.bookCache.get(tokenId) : undefined;
+      const bidStr = typeof entry?.bestBid === 'number' && entry.bestBid > 0 ? `$${entry.bestBid.toFixed(3)}` : 'N/A';
+
       pendingDetails.push(
-        `${inv.slug} [falta ${missingQty.toFixed(1)} ${missingOutcome} | ordem: ${orderStr} | WS ask: ${askStr}]`
+        `${inv.slug} [falta ${missingQty.toFixed(1)} ${missingOutcome} | tok:${tok} | ordem: ${orderStr} | WS bid/ask: ${bidStr}/${askStr}]`
       );
     }
 
@@ -2240,6 +2250,12 @@ export class PassiveQuotingEngine {
 
             const sizeUsd = Number((shares * price).toFixed(4));
             const id = `pmm_open_${++this.orderSeq}`;
+
+            const cachedForToken = this.bookCache.get(tokenId);
+            console.log(
+              'PASSIVE_MM',
+              `🔍 [REHYDRATE_DEBUG] slug=${slug} | outcome=${outcome} (${side}) | tokenId=...${tokenId.slice(-8)} | cand=${Boolean(matchedCandidate)} | remotePrice=${price} | cacheAsk=${cachedForToken?.bestAsk ?? 'N/A'} | cacheBid=${cachedForToken?.bestBid ?? 'N/A'}`
+            );
 
             this.orders.set(id, {
               id,
