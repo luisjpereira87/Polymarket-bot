@@ -2090,12 +2090,6 @@ export class PassiveQuotingEngine {
           if (outcome === 'No' && !inv.noTokenId) inv.noTokenId = resolvedTokenId;
         }
 
-        const tokenId = String(pos?.tokenId ?? pos?.asset ?? '');
-        if (tokenId) {
-          if (outcome === 'Yes' && !inv.yesTokenId) inv.yesTokenId = tokenId;
-          if (outcome === 'No' && !inv.noTokenId) inv.noTokenId = tokenId;
-        }
-
         const existingSideShares = outcome === 'Yes' ? inv.yesShares : inv.noShares;
         if (existingSideShares >= shares - 1e-4) {
           continue;
@@ -2119,9 +2113,10 @@ export class PassiveQuotingEngine {
         this.orders.set(id, {
           id,
           slug,
+          conditionId: String(pos?.conditionId ?? pos?.market ?? '').trim() || undefined,
           side,
           outcome,
-          tokenId: String(pos?.tokenId ?? pos?.asset ?? ''),
+          tokenId: resolvedTokenId,
           price: avgPrice,
           sizeUsd: costUsd,
           shares: missingSharesToSync,
@@ -2176,7 +2171,7 @@ export class PassiveQuotingEngine {
           );
 
           for (const remote of openOrders as any[]) {
-            const extId = String(remote?.id ?? remote?.orderId ?? remote?.order_id ?? '');
+            const extId = String(remote?.id ?? remote?.orderId ?? remote?.order_id ?? '').trim();
             if (!extId) continue;
 
             const alreadyTracked = Array.from(this.orders.values()).some(
@@ -2186,25 +2181,34 @@ export class PassiveQuotingEngine {
 
             const tokenId = String(
               remote?.asset_id ?? remote?.tokenId ?? remote?.token_id ?? remote?.asset ?? ''
-            );
+            ).trim();
+            if (!tokenId) continue;
+
+            const remoteConditionId = String(
+              remote?.market ?? remote?.conditionId ?? remote?.condition_id ?? ''
+            ).trim();
+
             const matchedCandidate = Array.from(this.candidates.values()).find(
-              (c) => c.yesTokenId === tokenId || c.noTokenId === tokenId
+              (c) =>
+                c.yesTokenId === tokenId ||
+                c.noTokenId === tokenId ||
+                (remoteConditionId && c.conditionId === remoteConditionId)
             );
+
             const matchedFilledOrder =
               rehydratedFilledOrders.find(
                 (o) =>
-                  (remote?.marketSlug && o.slug === remote.marketSlug) ||
-                  (remote?.slug && o.slug === remote.slug)
+                  (remote?.marketSlug && o.slug === String(remote.marketSlug).trim()) ||
+                  (remote?.slug && o.slug === String(remote.slug).trim()) ||
+                  (remoteConditionId && o.conditionId && o.conditionId === remoteConditionId) ||
+                  (o.tokenId && o.tokenId === tokenId)
               ) ??
               rehydratedFilledOrders.find((o) => {
-                const sameCandidatePair =
-                  matchedCandidate &&
-                  ((matchedCandidate.yesTokenId === o.tokenId && matchedCandidate.noTokenId === tokenId) ||
-                    (matchedCandidate.noTokenId === o.tokenId && matchedCandidate.yesTokenId === tokenId));
-                const unmatchedFilledSlug = !Array.from(this.orders.values()).some(
-                  (other) => other.status === 'OPEN' && other.slug === o.slug
-                );
-                return Boolean(sameCandidatePair || unmatchedFilledSlug);
+                if (!matchedCandidate) return false;
+                const sameMarketTokens =
+                  (matchedCandidate.yesTokenId === o.tokenId || matchedCandidate.noTokenId === o.tokenId) &&
+                  (matchedCandidate.yesTokenId === tokenId || matchedCandidate.noTokenId === tokenId);
+                return sameMarketTokens;
               });
 
             const resolvedSlug = String(
@@ -2230,13 +2234,29 @@ export class PassiveQuotingEngine {
               outcome = 'No';
             } else if (matchedCandidate?.yesTokenId === tokenId || outcomeRaw === 'yes' || outcomeRaw === 'up') {
               outcome = 'Yes';
-            } else if (matchedFilledOrder) {
+            } else if (matchedFilledOrder && matchedFilledOrder.tokenId && matchedFilledOrder.tokenId !== tokenId) {
               outcome = matchedFilledOrder.outcome === 'Yes' ? 'No' : 'Yes';
+            } else if (matchedFilledOrder && matchedFilledOrder.tokenId === tokenId) {
+              outcome = matchedFilledOrder.outcome;
             } else {
               outcome = 'Yes';
             }
 
             const side: 'BUY_YES' | 'BUY_NO' = outcome === 'No' ? 'BUY_NO' : 'BUY_YES';
+
+            const duplicateOpenOrder = Array.from(this.orders.values()).some(
+              (o) =>
+                o.status === 'OPEN' &&
+                (o.tokenId === tokenId || (o.slug === slug && o.side === side))
+            );
+            if (duplicateOpenOrder) {
+              console.log(
+                'PASSIVE_MM',
+                `⏭️ Ordem OPEN duplicada ignorada na rehidratação: ${slug} [${outcome} | tok:${tokenId.slice(-8)} | id:${extId}]`
+              );
+              continue;
+            }
+
             const price = Number(remote?.price ?? 0);
             const shares = Number(
               remote?.remainingSize ??
@@ -2261,7 +2281,7 @@ export class PassiveQuotingEngine {
               id,
               orderId: extId,
               slug,
-              conditionId: matchedCandidate?.conditionId,
+              conditionId: matchedCandidate?.conditionId ?? (remoteConditionId || undefined),
               question: matchedCandidate?.question,
               side,
               outcome,
@@ -2286,6 +2306,7 @@ export class PassiveQuotingEngine {
         );
       }
     }
+
     const extraTokens: string[] = [];
     for (const inv of this.inventories.values()) {
       if (inv.yesTokenId) extraTokens.push(inv.yesTokenId);
