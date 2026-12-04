@@ -457,6 +457,7 @@ export class PassiveQuotingEngine {
   private recentMergeAt = new Map<string, number>();
   private readonly postMergeCooldownMs = 5_000;
   private orphanTimeoutLoggedAt = new Map<string, number>();
+  private suppressedLegUntil = new Map<string, number>();
 
   constructor(
     private readonly orderbookService?: {
@@ -1268,6 +1269,10 @@ export class PassiveQuotingEngine {
         );
         if (hasOpenMissingLeg) continue;
 
+        if ((this.suppressedLegUntil.get(`${inv.slug}:${missingSide}`) ?? 0) > Date.now()) {
+          continue;
+        }
+
         const market = this.candidates.get(inv.slug);
         if (market?.conditionId) inv.conditionId = market.conditionId;
         if (market?.yesTokenId) inv.yesTokenId = market.yesTokenId;
@@ -1929,6 +1934,7 @@ export class PassiveQuotingEngine {
 
           if (st === 'CANCELLED' || st === 'CANCELED' || st === 'EXPIRED') {
             order.status = 'CANCELLED';
+            this.suppressedLegUntil.set(`${order.slug}:${order.side}`, Date.now() + 15 * 60 * 1000);
             this.orders.delete(localId);
             console.log(
               'PASSIVE_MM',
