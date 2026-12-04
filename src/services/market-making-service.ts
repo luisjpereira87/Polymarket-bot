@@ -1200,7 +1200,7 @@ export class PassiveQuotingEngine {
         await this.syncLiveOrders();
       }
 
-      // 1. Avaliar fills simulados (DRY_RUN), ordens OPEN órfãs antigas e movimento adverso
+      // 1. Avaliar fills simulados (DRY_RUN), repricing em LIVE, ordens OPEN órfãs antigas e movimento adverso
       for (const order of this.orders.values()) {
         if (order.status !== 'OPEN' || this.evaluatingOrderIds.has(order.id)) continue;
         if (this.closingOrphans.has(`${order.slug}-${order.outcome}`)) continue;
@@ -1219,6 +1219,57 @@ export class PassiveQuotingEngine {
           }
 
           const inv = this.inventories.get(order.slug);
+
+          if (!isDryRun && order.orderId && order.tokenId) {
+            const repriceMinAgeMs = 60_000;
+            const repriceThreshold = 0.015;
+            const bookEntry = this.bookCache.get(order.tokenId);
+            const wsMaxStaleMs = config.wsMaxStaleMs ?? 15_000;
+            const freshBook =
+              bookEntry && Date.now() - bookEntry.updatedAt <= wsMaxStaleMs ? bookEntry : undefined;
+
+            const bestBid = freshBook?.bestBid;
+            const referenceBid =
+              typeof bestBid === 'number' && bestBid > 0
+                ? bestBid
+                : liveAsk > 0
+                  ? Math.max(minQuotePrice, this.roundPrice(liveAsk - 0.01))
+                  : undefined;
+
+            if (
+              typeof referenceBid === 'number' &&
+              referenceBid >= minQuotePrice &&
+              referenceBid <= maxQuotePrice &&
+              Date.now() - order.createdAt >= repriceMinAgeMs
+            ) {
+              let targetPrice = this.roundPrice(referenceBid);
+
+              if (inv) {
+                const oppositeFilledShares =
+                  order.side === 'BUY_NO' ? inv.yesShares : inv.noShares;
+                const oppositeFilledCost =
+                  order.side === 'BUY_NO' ? inv.yesCostUsd : inv.noCostUsd;
+                if (oppositeFilledShares > 0 && oppositeFilledCost > 0) {
+                  const avgOppositePrice = oppositeFilledCost / oppositeFilledShares;
+                  const maxAllowedPrice = this.roundPrice(maxCombinedPrice - avgOppositePrice);
+                  if (maxAllowedPrice >= minQuotePrice) {
+                    targetPrice = Math.min(targetPrice, maxAllowedPrice);
+                  }
+                }
+              }
+
+              const priceDiff = Math.abs(targetPrice - order.price);
+              if (priceDiff >= repriceThreshold && targetPrice >= minQuotePrice && targetPrice <= maxQuotePrice) {
+                this.suppressedLegUntil.set(`${order.slug}:${order.side}`, Date.now() + 30_000);
+                await this.cancelOrder(
+                  order,
+                  `Repricing: ordem $${order.price.toFixed(3)} -> alvo $${targetPrice.toFixed(3)} (diff $${priceDiff.toFixed(3)})`
+                );
+                continue;
+              }
+            }
+          }
+
           const oppositeSide: 'BUY_YES' | 'BUY_NO' = order.side === 'BUY_YES' ? 'BUY_NO' : 'BUY_YES';
           const hasOppositeOpen = Array.from(this.orders.values()).some(
             (o) => o.id !== order.id && o.slug === order.slug && o.status === 'OPEN' && o.side === oppositeSide
@@ -1277,6 +1328,8 @@ export class PassiveQuotingEngine {
         if (market?.conditionId) inv.conditionId = market.conditionId;
         if (market?.yesTokenId) inv.yesTokenId = market.yesTokenId;
         if (market?.noTokenId) inv.noTokenId = market.noTokenId;
+
+        await this.ensureInventoryTokens(inv);
 
         const tokenId =
           missingSide === 'BUY_YES'
@@ -1939,7 +1992,10 @@ export class PassiveQuotingEngine {
 
           if (st === 'CANCELLED' || st === 'CANCELED' || st === 'EXPIRED') {
             order.status = 'CANCELLED';
-            this.suppressedLegUntil.set(`${order.slug}:${order.side}`, Date.now() + 15 * 60 * 1000);
+            const existingSuppressUntil = this.suppressedLegUntil.get(`${order.slug}:${order.side}`) ?? 0;
+            if (existingSuppressUntil <= Date.now()) {
+              this.suppressedLegUntil.set(`${order.slug}:${order.side}`, Date.now() + 15 * 60 * 1000);
+            }
             this.orders.delete(localId);
             console.log(
               'PASSIVE_MM',
@@ -1995,20 +2051,18 @@ export class PassiveQuotingEngine {
 
     const openDetails = openOrders.map((o) => {
       const outcome = o.outcome.toUpperCase();
-      const wsAsk = this.bookCache.get(o.tokenId)?.bestAsk;
-      // Dentro de openDetails:
       const tok = o.tokenId ? o.tokenId.slice(-8) : 'none';
-      const entry = this.bookCache.get(o.tokenId);
-      const askStr = typeof entry?.bestAsk === 'number' && entry.bestAsk > 0 ? `$${entry.bestAsk.toFixed(3)}` : 'N/A';
-      const bidStr = typeof entry?.bestBid === 'number' && entry.bestBid > 0 ? `$${entry.bestBid.toFixed(3)}` : 'N/A';
+      const entry = o.tokenId ? this.bookCache.get(o.tokenId) : undefined;
+      const askStr =
+        typeof entry?.bestAsk === 'number' && entry.bestAsk > 0 ? `$${entry.bestAsk.toFixed(3)}` : 'N/A';
+      const bidStr =
+        typeof entry?.bestBid === 'number' && entry.bestBid > 0 ? `$${entry.bestBid.toFixed(3)}` : 'N/A';
+      const diffSuffix =
+        typeof entry?.bestAsk === 'number' && entry.bestAsk > 0
+          ? ` (dif: $${(entry.bestAsk - o.price).toFixed(3)})`
+          : '';
 
-      if (typeof wsAsk === 'number' && wsAsk > 0) {
-        const diff = wsAsk - o.price;
-        return `${o.slug} [${outcome} ${o.shares.toFixed(1)} @ $${o.price.toFixed(3)} | WS ask: $${wsAsk.toFixed(3)} (dif: $${diff.toFixed(3)})]`;
-      }
-
-      //return `${o.slug} [${outcome} ${o.shares.toFixed(1)} @ $${o.price.toFixed(3)} | WS ask: N/A]`;
-      return `${o.slug} [${outcome} ${o.shares.toFixed(1)} @ $${o.price.toFixed(3)} | tok:${tok} | WS bid/ask: ${bidStr}/${askStr}]`;
+      return `${o.slug} [${outcome} ${o.shares.toFixed(1)} @ $${o.price.toFixed(3)} | tok:${tok} | WS bid/ask: ${bidStr}/${askStr}${diffSuffix}]`;
     });
 
     const pendingDetails: string[] = [];
@@ -2024,16 +2078,16 @@ export class PassiveQuotingEngine {
       const tokenId =
         openLeg?.tokenId ??
         (missingSide === 'BUY_YES'
-          ? this.candidates.get(inv.slug)?.yesTokenId ?? this.findTokenIdFromHistory(inv.slug, 'Yes')
-          : this.candidates.get(inv.slug)?.noTokenId ?? this.findTokenIdFromHistory(inv.slug, 'No'));
-
-      const wsAsk = tokenId ? this.bookCache.get(tokenId)?.bestAsk : undefined;
-      const orderStr = openLeg ? `$${openLeg.price.toFixed(3)}` : 'sem ordem';
-      const askStr = typeof wsAsk === 'number' && wsAsk > 0 ? `$${wsAsk.toFixed(3)}` : 'N/A';
+          ? inv.yesTokenId ?? this.candidates.get(inv.slug)?.yesTokenId ?? this.findTokenIdFromHistory(inv.slug, 'Yes')
+          : inv.noTokenId ?? this.candidates.get(inv.slug)?.noTokenId ?? this.findTokenIdFromHistory(inv.slug, 'No'));
 
       const tok = tokenId ? tokenId.slice(-8) : 'none';
       const entry = tokenId ? this.bookCache.get(tokenId) : undefined;
-      const bidStr = typeof entry?.bestBid === 'number' && entry.bestBid > 0 ? `$${entry.bestBid.toFixed(3)}` : 'N/A';
+      const orderStr = openLeg ? `$${openLeg.price.toFixed(3)}` : 'sem ordem';
+      const askStr =
+        typeof entry?.bestAsk === 'number' && entry.bestAsk > 0 ? `$${entry.bestAsk.toFixed(3)}` : 'N/A';
+      const bidStr =
+        typeof entry?.bestBid === 'number' && entry.bestBid > 0 ? `$${entry.bestBid.toFixed(3)}` : 'N/A';
 
       pendingDetails.push(
         `${inv.slug} [falta ${missingQty.toFixed(1)} ${missingOutcome} | tok:${tok} | ordem: ${orderStr} | WS bid/ask: ${bidStr}/${askStr}]`
@@ -2356,5 +2410,53 @@ export class PassiveQuotingEngine {
       return true;
     }
     return Array.from(this.orders.values()).some((o) => o.slug === slug && o.status === 'OPEN');
+  }
+
+  private async ensureInventoryTokens(inv: PassiveMarketInventory): Promise<void> {
+    const candidate = this.candidates.get(inv.slug);
+    if (candidate?.conditionId && !inv.conditionId) inv.conditionId = candidate.conditionId;
+    if (candidate?.yesTokenId && !inv.yesTokenId) inv.yesTokenId = candidate.yesTokenId;
+    if (candidate?.noTokenId && !inv.noTokenId) inv.noTokenId = candidate.noTokenId;
+
+    if (!inv.yesTokenId) {
+      inv.yesTokenId = this.findTokenIdFromHistory(inv.slug, 'Yes');
+    }
+    if (!inv.noTokenId) {
+      inv.noTokenId = this.findTokenIdFromHistory(inv.slug, 'No');
+    }
+
+    if (!inv.yesTokenId || !inv.noTokenId) {
+      try {
+        const url = `https://gamma-api.polymarket.com/markets?slug=${encodeURIComponent(inv.slug)}`;
+        const res = await fetch(url);
+        if (res.ok) {
+          const data = await res.json();
+          const market = Array.isArray(data) ? data[0] : null;
+          const rawTokens = market?.clobTokenIds;
+          const tokenIds: string[] = Array.isArray(rawTokens)
+            ? rawTokens.map((t: unknown) => String(t ?? '').trim()).filter(Boolean)
+            : typeof rawTokens === 'string'
+              ? JSON.parse(rawTokens).map((t: unknown) => String(t ?? '').trim()).filter(Boolean)
+              : [];
+
+          if (!inv.conditionId && market?.conditionId) {
+            inv.conditionId = String(market.conditionId).trim();
+          }
+          if (!inv.yesTokenId && tokenIds[0]) {
+            inv.yesTokenId = tokenIds[0];
+          }
+          if (!inv.noTokenId && tokenIds[1]) {
+            inv.noTokenId = tokenIds[1];
+          }
+        }
+      } catch {
+        // Falha pontual de rede: segue sem bloquear o tick
+      }
+    }
+
+    const tokensToWatch = [inv.yesTokenId, inv.noTokenId].filter((t): t is string => Boolean(t));
+    if (tokensToWatch.length > 0) {
+      this.subscribeAssets(tokensToWatch);
+    }
   }
 }
