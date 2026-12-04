@@ -1281,6 +1281,20 @@ export class PassiveQuotingEngine {
         if (!tokenId) continue;
 
         const cachedAsk = this.bookCache.get(tokenId)?.bestAsk;
+        let liveRestAsk: number | undefined;
+
+        if (cachedAsk === undefined && this.orderbookService?.getBestAskPrice) {
+          const fetchedAsk = await this.orderbookService.getBestAskPrice(tokenId).catch(() => null);
+          if (typeof fetchedAsk === 'number' && fetchedAsk > 0 && fetchedAsk < 1) {
+            liveRestAsk = fetchedAsk;
+            this.bookCache.set(tokenId, {
+              ...(this.bookCache.get(tokenId) ?? {}),
+              bestAsk: fetchedAsk,
+              updatedAt: Date.now(),
+            });
+          }
+        }
+
         const fallbackAsk =
           missingSide === 'BUY_YES'
             ? market?.bestAsk
@@ -1288,7 +1302,7 @@ export class PassiveQuotingEngine {
               ? this.roundPrice(1 - market.bestBid)
               : undefined;
 
-        const rawQuotePrice = this.roundPrice(cachedAsk ?? fallbackAsk ?? 0);
+        const rawQuotePrice = this.roundPrice(cachedAsk ?? liveRestAsk ?? fallbackAsk ?? 0);
         if (rawQuotePrice <= 0.02 || rawQuotePrice >= 0.98) continue;
 
         let avgFilledPrice = 0;
@@ -2043,6 +2057,13 @@ export class PassiveQuotingEngine {
         activeMmSlugs.add(slug);
 
         const inv = this.getOrCreateInventory(slug);
+
+        const tokenId = String(pos?.tokenId ?? pos?.asset ?? '');
+        if (tokenId) {
+          if (outcome === 'Yes' && !inv.yesTokenId) inv.yesTokenId = tokenId;
+          if (outcome === 'No' && !inv.noTokenId) inv.noTokenId = tokenId;
+        }
+
         const existingSideShares = outcome === 'Yes' ? inv.yesShares : inv.noShares;
         if (existingSideShares >= shares - 1e-4) {
           continue;
@@ -2226,6 +2247,17 @@ export class PassiveQuotingEngine {
           `⚠️ Falha ao rehidratar ordens abertas: ${err instanceof Error ? err.message : String(err)}`
         );
       }
+    }
+    const extraTokens: string[] = [];
+    for (const inv of this.inventories.values()) {
+      if (inv.yesTokenId) extraTokens.push(inv.yesTokenId);
+      if (inv.noTokenId) extraTokens.push(inv.noTokenId);
+    }
+    for (const ord of this.orders.values()) {
+      if (ord.status === 'OPEN' && ord.tokenId) extraTokens.push(ord.tokenId);
+    }
+    if (extraTokens.length > 0) {
+      this.subscribeAssets(extraTokens);
     }
   }
 
