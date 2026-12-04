@@ -2052,10 +2052,17 @@ export class PassiveQuotingEngine {
   private async rehydrateExistingState(config: PassiveQuotingConfig): Promise<void> {
     const positionsMap = typeof config.positions === 'function' ? config.positions() : null;
     const activeMmSlugs = new Set<string>();
+    const slugByTokenOrCondition = new Map<string, string>();
 
     if (positionsMap && positionsMap.size > 0) {
       for (const [key, rawPos] of positionsMap.entries()) {
         const pos = rawPos as any;
+        const posSlug = String(pos?.marketSlug ?? pos?.slug ?? '').trim();
+        const posToken = String(pos?.tokenId ?? pos?.asset ?? '').trim();
+        const posCond = String(pos?.conditionId ?? pos?.market ?? '').trim();
+        if (posSlug && posToken) slugByTokenOrCondition.set(posToken, posSlug);
+        if (posSlug && posCond) slugByTokenOrCondition.set(posCond, posSlug);
+
         const isMmPos =
           pos?.strategy === 'MARKET_MAKING' ||
           String(pos?.traderAddress ?? '').startsWith('PassiveMM-') ||
@@ -2063,7 +2070,7 @@ export class PassiveQuotingEngine {
 
         if (!isMmPos) continue;
 
-        const slug = String(pos?.marketSlug ?? pos?.slug ?? '').trim();
+        const slug = posSlug;
         const shares = Number(pos?.size ?? 0);
         const avgPrice = Number(pos?.avgEntryPrice ?? pos?.avgPrice ?? 0);
         const outcomeRaw = String(pos?.outcome ?? '').toLowerCase();
@@ -2080,7 +2087,7 @@ export class PassiveQuotingEngine {
         const inv = this.getOrCreateInventory(slug);
 
         const resolvedTokenId =
-          String(pos?.tokenId ?? pos?.asset ?? '').trim() ||
+          posToken ||
           (outcome === 'Yes'
             ? this.candidates.get(slug)?.yesTokenId ?? this.findTokenIdFromHistory(slug, 'Yes') ?? ''
             : this.candidates.get(slug)?.noTokenId ?? this.findTokenIdFromHistory(slug, 'No') ?? '');
@@ -2088,6 +2095,7 @@ export class PassiveQuotingEngine {
         if (resolvedTokenId) {
           if (outcome === 'Yes' && !inv.yesTokenId) inv.yesTokenId = resolvedTokenId;
           if (outcome === 'No' && !inv.noTokenId) inv.noTokenId = resolvedTokenId;
+          slugByTokenOrCondition.set(resolvedTokenId, slug);
         }
 
         const existingSideShares = outcome === 'Yes' ? inv.yesShares : inv.noShares;
@@ -2113,7 +2121,7 @@ export class PassiveQuotingEngine {
         this.orders.set(id, {
           id,
           slug,
-          conditionId: String(pos?.conditionId ?? pos?.market ?? '').trim() || undefined,
+          conditionId: posCond || undefined,
           side,
           outcome,
           tokenId: resolvedTokenId,
@@ -2162,13 +2170,12 @@ export class PassiveQuotingEngine {
 
       try {
         const openOrders = await getOpenFn.call(this.tradingService);
-        this.hasRehydratedOpenOrders = true;
 
         if (Array.isArray(openOrders)) {
           console.log('PASSIVE_MM', `🔎 Encontradas ${openOrders.length} ordem(ns) aberta(s) na CLOB.`);
-          const rehydratedFilledOrders = Array.from(this.orders.values()).filter(
-            (o) => o.status === 'FILLED'
-          );
+          const existingOrdersList = Array.from(this.orders.values());
+          const rehydratedFilledOrders = existingOrdersList.filter((o) => o.status === 'FILLED');
+          let unresolvedCount = 0;
 
           for (const remote of openOrders as any[]) {
             const extId = String(remote?.id ?? remote?.orderId ?? remote?.order_id ?? '').trim();
@@ -2195,6 +2202,12 @@ export class PassiveQuotingEngine {
                 (remoteConditionId && c.conditionId === remoteConditionId)
             );
 
+            const matchedExistingOrder = existingOrdersList.find(
+              (o) =>
+                (o.tokenId && o.tokenId === tokenId) ||
+                (remoteConditionId && o.conditionId && o.conditionId === remoteConditionId)
+            );
+
             const matchedFilledOrder =
               rehydratedFilledOrders.find(
                 (o) =>
@@ -2205,21 +2218,26 @@ export class PassiveQuotingEngine {
               ) ??
               rehydratedFilledOrders.find((o) => {
                 if (!matchedCandidate) return false;
-                const sameMarketTokens =
+                return (
                   (matchedCandidate.yesTokenId === o.tokenId || matchedCandidate.noTokenId === o.tokenId) &&
-                  (matchedCandidate.yesTokenId === tokenId || matchedCandidate.noTokenId === tokenId);
-                return sameMarketTokens;
+                  (matchedCandidate.yesTokenId === tokenId || matchedCandidate.noTokenId === tokenId)
+                );
               });
 
             const resolvedSlug = String(
               remote?.marketSlug ??
               remote?.slug ??
+              remote?.market_slug ??
               matchedCandidate?.slug ??
+              matchedExistingOrder?.slug ??
               matchedFilledOrder?.slug ??
+              slugByTokenOrCondition.get(tokenId) ??
+              (remoteConditionId ? slugByTokenOrCondition.get(remoteConditionId) : '') ??
               ''
             ).trim();
 
             if (!resolvedSlug) {
+              unresolvedCount++;
               console.warn(
                 'PASSIVE_MM',
                 `⚠️ Ordem OPEN ignorada na rehidratação por falta de slug legível (tokenId=${tokenId.slice(0, 14)}..., id=${extId})`
@@ -2298,6 +2316,12 @@ export class PassiveQuotingEngine {
               `♻️ Rehidratada ordem OPEN: ${slug} [${outcome} ${shares.toFixed(2)} @ $${price.toFixed(3)} | id: ${extId}]`
             );
           }
+
+          if (unresolvedCount === 0) {
+            this.hasRehydratedOpenOrders = true;
+          }
+        } else {
+          this.hasRehydratedOpenOrders = true;
         }
       } catch (err) {
         console.warn(
