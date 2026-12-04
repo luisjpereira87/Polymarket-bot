@@ -1315,11 +1315,6 @@ export class PassiveQuotingEngine {
         const missingShares = Math.floor(Math.abs(diff));
         if (missingShares < minOrderShares) continue;
 
-        const hasOpenMissingLeg = Array.from(this.orders.values()).some(
-          (o) => o.slug === inv.slug && o.status === 'OPEN' && o.side === missingSide
-        );
-        if (hasOpenMissingLeg) continue;
-
         if ((this.suppressedLegUntil.get(`${inv.slug}:${missingSide}`) ?? 0) > Date.now()) {
           continue;
         }
@@ -1337,6 +1332,13 @@ export class PassiveQuotingEngine {
             : inv.noTokenId ?? market?.noTokenId ?? this.findTokenIdFromHistory(inv.slug, 'No');
 
         if (!tokenId) continue;
+
+        const hasOpenMissingLeg = Array.from(this.orders.values()).some(
+          (o) =>
+            o.status === 'OPEN' &&
+            ((o.slug === inv.slug && o.side === missingSide) || o.tokenId === tokenId)
+        );
+        if (hasOpenMissingLeg) continue;
 
         const wsMaxStaleMs = config.wsMaxStaleMs ?? 15_000;
         const cachedEntry = this.bookCache.get(tokenId);
@@ -2278,7 +2280,7 @@ export class PassiveQuotingEngine {
                 );
               });
 
-            const resolvedSlug = String(
+            let resolvedSlug = String(
               remote?.marketSlug ??
               remote?.slug ??
               remote?.market_slug ??
@@ -2290,6 +2292,38 @@ export class PassiveQuotingEngine {
               ''
             ).trim();
 
+            if (!resolvedSlug && tokenId) {
+              try {
+                const url = `https://gamma-api.polymarket.com/markets?clob_token_ids=${encodeURIComponent(tokenId)}`;
+                const res = await fetch(url);
+                if (res.ok) {
+                  const data = await res.json();
+                  const m = Array.isArray(data) ? data[0] : null;
+                  if (m?.slug) {
+                    resolvedSlug = String(m.slug).trim();
+                    const rawTokens = m?.clobTokenIds;
+                    const tokenIds: string[] = Array.isArray(rawTokens)
+                      ? rawTokens.map((t: unknown) => String(t ?? '').trim()).filter(Boolean)
+                      : typeof rawTokens === 'string'
+                        ? JSON.parse(rawTokens).map((t: unknown) => String(t ?? '').trim()).filter(Boolean)
+                        : [];
+
+                    const inv = this.getOrCreateInventory(resolvedSlug);
+                    if (m?.conditionId && !inv.conditionId) inv.conditionId = String(m.conditionId).trim();
+                    if (tokenIds[0] && !inv.yesTokenId) inv.yesTokenId = tokenIds[0];
+                    if (tokenIds[1] && !inv.noTokenId) inv.noTokenId = tokenIds[1];
+
+                    slugByTokenOrCondition.set(tokenId, resolvedSlug);
+                    if (m?.conditionId) {
+                      slugByTokenOrCondition.set(String(m.conditionId).trim(), resolvedSlug);
+                    }
+                  }
+                }
+              } catch {
+                // Ignora falha pontual de rede e segue para a verificação seguinte
+              }
+            }
+
             if (!resolvedSlug) {
               unresolvedCount++;
               console.warn(
@@ -2300,11 +2334,22 @@ export class PassiveQuotingEngine {
             }
             const slug = resolvedSlug;
 
+            const invForSlug = this.inventories.get(slug);
             const outcomeRaw = String(remote?.outcome ?? '').trim().toLowerCase();
             let outcome: 'Yes' | 'No';
-            if (matchedCandidate?.noTokenId === tokenId || outcomeRaw === 'no' || outcomeRaw === 'down') {
+            if (
+              matchedCandidate?.noTokenId === tokenId ||
+              invForSlug?.noTokenId === tokenId ||
+              outcomeRaw === 'no' ||
+              outcomeRaw === 'down'
+            ) {
               outcome = 'No';
-            } else if (matchedCandidate?.yesTokenId === tokenId || outcomeRaw === 'yes' || outcomeRaw === 'up') {
+            } else if (
+              matchedCandidate?.yesTokenId === tokenId ||
+              invForSlug?.yesTokenId === tokenId ||
+              outcomeRaw === 'yes' ||
+              outcomeRaw === 'up'
+            ) {
               outcome = 'Yes';
             } else if (matchedFilledOrder && matchedFilledOrder.tokenId && matchedFilledOrder.tokenId !== tokenId) {
               outcome = matchedFilledOrder.outcome === 'Yes' ? 'No' : 'Yes';
@@ -2353,7 +2398,7 @@ export class PassiveQuotingEngine {
               id,
               orderId: extId,
               slug,
-              conditionId: matchedCandidate?.conditionId ?? (remoteConditionId || undefined),
+              conditionId: matchedCandidate?.conditionId ?? invForSlug?.conditionId ?? (remoteConditionId || undefined),
               question: matchedCandidate?.question,
               side,
               outcome,
