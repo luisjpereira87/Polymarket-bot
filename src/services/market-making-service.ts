@@ -1277,7 +1277,20 @@ export class PassiveQuotingEngine {
           const hasOppositeInventory =
             oppositeSide === 'BUY_YES' ? (inv?.yesShares ?? 0) > 1e-4 : (inv?.noShares ?? 0) > 1e-4;
 
-          if (!hasOppositeOpen && !hasOppositeInventory && Date.now() - order.createdAt >= maxOrphanAgeMs) {
+          const isRehydratedOpenOrder = order.id.startsWith('pmm_open_');
+          const hasSameSideInventory =
+            order.side === 'BUY_YES' ? (inv?.yesShares ?? 0) > 1e-4 : (inv?.noShares ?? 0) > 1e-4;
+          const orphanTimeoutMs = isRehydratedOpenOrder
+            ? Math.max(maxOrphanAgeMs * 6, 540_000) // 9 min para ordens rehidratadas
+            : Math.max(maxOrphanAgeMs * 3, 270_000); // 4.5 min para ordens novas
+
+          if (
+            !isRehydratedOpenOrder &&
+            !hasOppositeOpen &&
+            !hasOppositeInventory &&
+            !hasSameSideInventory &&
+            Date.now() - order.createdAt >= orphanTimeoutMs
+          ) {
             await this.cancelOrder(
               order,
               `Perna órfã sem par completo há ${Math.round((Date.now() - order.createdAt) / 1000)}s`
