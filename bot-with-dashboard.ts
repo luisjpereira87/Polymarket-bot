@@ -165,7 +165,7 @@ let CONFIG = {
     minOrderUsd: 1.05,
     topN: 25,
 
-    maxActiveMarkets: 3,          // Começa com 1 mercado em LIVE
+    maxActiveMarkets: 2,          // Começa com 1 mercado em LIVE
     maxInventoryUsdPerSide: 5.0,
     minSeenCount: 3,
     maxTotalDrift: 0.04,
@@ -184,6 +184,36 @@ let CONFIG = {
 
     stopLossBeforeResolutionMs: 2 * 60 * 60 * 1000,
     orphanStopLossPct: 0.15,
+  },
+  /** 
+  endgameTrading: {
+    enabled: process.env.ENDGAME_ENABLED === 'true',
+    checkIntervalMs: 2000,
+    maxSecondsLeft: 300,
+    minSecondsLeft: 12,
+    minLimitPrice: 0.85,
+    maxLimitPrice: 0.97,
+    minAbsZ: 1.2, //2.0
+    minEdge: 0.001, //0.002,
+    fee: 0.002, //0.01,
+    minTradeSize: 1,
+    maxTradeSize: 10,
+    capitalPercentage: 0.05,
+  },
+  **/
+  endgameTrading: {
+    enabled: process.env.ENDGAME_ENABLED === 'true',
+    checkIntervalMs: 2000,
+    maxSecondsLeft: 240,       // 4 min (dá 1 min extra para apanhar o ask antes de colar em 0.99)
+    minSecondsLeft: 18,        // Evita ordens tardias perto do bloqueio do livro
+    minLimitPrice: 0.88,       // Entra mais cedo na subida, onde ainda há liquidez no ask
+    maxLimitPrice: 0.965,      // Teto prático onde ainda sobra margem líquida após fee
+    minAbsZ: 1.45,             // Meio-termo entre 1.2 (ruído) e 1.8 (preço já esgotado)
+    minEdge: 0.003,            // Edge suficiente sem bloquear sinais válidos na faixa 0.90-0.95
+    fee: 0.004,                // Cobertura realista da taker fee nessa faixa de preço
+    minTradeSize: 5,
+    maxTradeSize: 6,
+    capitalPercentage: 0.05,
   },
 
   dryRun: process.env.DRY_RUN !== 'false',
@@ -831,7 +861,13 @@ async function setupSmartMoney(sdk: PolymarketSDK) {
 const DRY_RUN_FEE_PCT = Number(process.env.DRY_RUN_FEE_PCT ?? '0.0156');
 function strategyOf(trade: SmartMoneyTrade): 'smartMoney' | 'direct' {
   const a = String(trade.traderAddress || '');
-  return a.startsWith('TrendFollowing-') || a.startsWith('ProbEdge-') ? 'direct' : 'smartMoney';
+  return (
+    a.startsWith('TrendFollowing-') ||
+    a.startsWith('ProbEdge-') ||
+    a.startsWith('Endgame-')
+  )
+    ? 'direct'
+    : 'smartMoney';
 }
 
 type PositionStrategy = 'SMART_MONEY' | 'DIRECT_TRADING' | 'MARKET_MAKING';
@@ -999,9 +1035,15 @@ function processTradeExecution(sdk: PolymarketSDK, trade: SmartMoneyTrade, resul
       const existingPos = realPositions.get(posKey);
 
       if (existingPos && existingPos.size > 0) {
+        const isEndgamePos =
+          String(existingPos.traderAddress || '').startsWith('Endgame-') ||
+          String(trade.traderAddress || '').startsWith('Endgame-');
+
         const closedShares = existingPos.size;
         const grossProfit = (execPrice - existingPos.avgEntryPrice) * closedShares;
-        const feeTotal = DRY_RUN_FEE_PCT * (existingPos.avgEntryPrice + execPrice) * closedShares;
+        const feeTotal = isEndgamePos
+          ? 0
+          : DRY_RUN_FEE_PCT * (existingPos.avgEntryPrice + execPrice) * closedShares;
         const profit = grossProfit - feeTotal;
         const tradeProceeds = closedShares * execPrice;
         const costBasis = closedShares * existingPos.avgEntryPrice;
@@ -1018,8 +1060,13 @@ function processTradeExecution(sdk: PolymarketSDK, trade: SmartMoneyTrade, resul
           liveMarketPrices.delete(posKey);
         }
 
-        log('TRADE', `✅ [DRY_RUN] SELL: ${closedShares.toFixed(1)} shares | PnL: $${profit.toFixed(2)} | Novo Caixa: $${financialState.availableCash.toFixed(2)}`);
+        const pnlFormatted = Math.abs(profit) < 0.01 ? profit.toFixed(4) : profit.toFixed(2);
+        log(
+          'TRADE',
+          `✅ [DRY_RUN] SELL: ${closedShares.toFixed(2)} shares | PnL: $${pnlFormatted} | Novo Caixa: $${financialState.availableCash.toFixed(2)}`
+        );
         recordTrade(profit, strat);
+        void updateBalances(sdk);
       }
     }
   } else {
@@ -1664,6 +1711,11 @@ async function setupDirectTrading(sdk: PolymarketSDK) {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function setupMarketMaking(sdk: PolymarketSDK) {
+
+  if (CONFIG.passiveMarketMaking.enabled === false) {
+    return;
+  }
+
   const getLiveCash = () => Math.max(0, liveFreeBalance || state.usdcEBalance || 0);
   sdk.marketMaking.startScanner({
     intervalMs: CONFIG.passiveMarketMaking.scanIntervalMs ?? 2 * 60 * 1000,
@@ -1918,6 +1970,38 @@ async function setupMarketMaking(sdk: PolymarketSDK) {
     },
   );
 }
+
+async function setupEndgameTrading(sdk: PolymarketSDK) {
+
+  return sdk.endgameTrading.startTradingLoop(
+    {
+      enabled: CONFIG.endgameTrading?.enabled ?? false,
+      amount: () =>
+        calculateDynamicTradeAmount(
+          state.usdcBalance,
+          state.consecutiveLosses,
+          CONFIG.endgameTrading ?? CONFIG.directTrading
+        ),
+      dryRun: CONFIG.dryRun,
+      checkIntervalMs: CONFIG.endgameTrading?.checkIntervalMs ?? 2000,
+      maxSecondsLeft: CONFIG.endgameTrading?.maxSecondsLeft ?? 90,
+      minSecondsLeft: CONFIG.endgameTrading?.minSecondsLeft ?? 12,
+      minLimitPrice: CONFIG.endgameTrading?.minLimitPrice ?? 0.88,
+      maxLimitPrice: CONFIG.endgameTrading?.maxLimitPrice ?? 0.97,
+      minAbsZ: CONFIG.endgameTrading?.minAbsZ ?? 2.0,
+      minEdge: CONFIG.endgameTrading?.minEdge ?? 0.015,
+      fee: CONFIG.endgameTrading?.fee ?? 0.01,
+      isCanTrade: () => canTrade(true),
+      positions: () => realPositions,
+    },
+    {
+      onTrade: async (trade, result) => {
+        processTradeExecution(sdk, trade, result);
+      },
+    }
+  );
+}
+
 
 function parseEndDate(rawEndDate: any, marketSlug?: string): Date {
   // 1. PRIORIDADE MÁXIMA: Tentar extrair o timestamp do slug (ex: btc-updown-15m-1790774100)
@@ -2416,6 +2500,7 @@ async function main() {
 
   await setupPriceMonitor(sdk);
   await setupMarketMaking(sdk);
+  await setupEndgameTrading(sdk);
 
   // 2. Atualiza a lista de carteiras do Smart Money automaticamente a cada 2 horas
   const TWO_HOURS_MS = 2 * 60 * 60 * 1000;
