@@ -455,7 +455,7 @@ export class PassiveQuotingEngine {
   private wsEventsCount = 0;
   private hasRehydratedOpenOrders = false;
   private recentMergeAt = new Map<string, number>();
-  private readonly postMergeCooldownMs = 5_000;
+  private readonly postMergeCooldownMs = 60_000;
   private orphanTimeoutLoggedAt = new Map<string, number>();
   private suppressedLegUntil = new Map<string, number>();
 
@@ -1426,6 +1426,7 @@ export class PassiveQuotingEngine {
       }
 
       // 3. Abrir novos pares apenas em candidatos elegíveis sem inventário pendente
+      const now = Date.now();
       const activeSlugs = new Set<string>();
       for (const o of this.orders.values()) {
         if (o.status === 'OPEN' && o.slug) activeSlugs.add(o.slug);
@@ -1434,13 +1435,18 @@ export class PassiveQuotingEngine {
         if (inv.yesShares > 1e-4 || inv.noShares > 1e-4) activeSlugs.add(slug);
       }
 
-      const currentActiveCandidates = Array.from(this.candidates.values()).filter((c) =>
-        activeSlugs.has(c.slug)
-      );
+      const currentActiveCandidates = Array.from(this.candidates.values()).filter((c) => {
+        if (!activeSlugs.has(c.slug)) return false;
+        const lastMerge = this.recentMergeAt.get(c.slug) ?? 0;
+        return now - lastMerge >= this.postMergeCooldownMs;
+      });
+
       const remainingSlots = Math.max(0, maxActiveMarkets - activeSlugs.size);
       const newEligibleCandidates = Array.from(this.candidates.values())
         .filter((c) => {
           if (activeSlugs.has(c.slug)) return false;
+          const lastMerge = this.recentMergeAt.get(c.slug) ?? 0;
+          if (now - lastMerge < this.postMergeCooldownMs) return false;
           const drift = Math.abs(c.midpoint - c.initialMidpoint);
           return c.seenCount >= minSeenCount && drift <= maxTotalDrift && c.yesTokenId && c.noTokenId;
         })
@@ -1460,6 +1466,11 @@ export class PassiveQuotingEngine {
         if (market.noTokenId) inv.noTokenId = market.noTokenId;
 
         if (inv.yesShares > 1e-4 || inv.noShares > 1e-4) {
+          continue;
+        }
+
+        // Se o limite de slots foi reduzido (ex: 3 -> 2), não reabre ordens em mercados vazios excedentes
+        if (activeSlugs.size > maxActiveMarkets) {
           continue;
         }
 
@@ -1493,6 +1504,11 @@ export class PassiveQuotingEngine {
 
         const needYes = !hasOpenYes && !currentPositions?.has(`${market.slug}-Yes`);
         const needNo = !hasOpenNo && !currentPositions?.has(`${market.slug}-No`);
+        // Num mercado sem inventário e sem ordens abertas, exige que ambos os lados possam abrir juntos
+        if (!hasOpenYes && !hasOpenNo && (!needYes || !needNo)) {
+          continue;
+        }
+
         if (!needYes && !needNo) continue;
 
         const maxSharesByBudget = Math.floor(orderSizeUsd / combinedPrice);
@@ -1851,6 +1867,8 @@ export class PassiveQuotingEngine {
 
       inv.completedPairs = Number((inv.completedPairs + matchedShares).toFixed(4));
       inv.realizedPairPnlUsd = Number((inv.realizedPairPnlUsd + pairPnl).toFixed(4));
+
+      this.markRecentMerge(order.slug);
 
       mergeEvent = {
         slug: order.slug,
