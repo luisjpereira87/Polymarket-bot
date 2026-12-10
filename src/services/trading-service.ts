@@ -812,7 +812,7 @@ export class TradingService {
     return cryptoKeywords.some(keyword => searchableText.includes(keyword));
   }
 
-  async getPolymarketBalances(): Promise<PolymarketBalances> {
+  async getPolymarketBalances__(): Promise<PolymarketBalances> {
     const proxyWallet = this.funderAddress;
 
     // 1. Buscar saldo livre, posições ativas, estatísticas globais e atividade recente em paralelo
@@ -899,6 +899,145 @@ export class TradingService {
           }
 
           if (isWin) {
+            wins++;
+            consecutiveWins++;
+            consecutiveLosses = 0;
+          } else {
+            losses++;
+            consecutiveLosses++;
+            consecutiveWins = 0;
+          }
+        }
+      }
+    } catch (err) {
+      console.warn(`[Stats] Não foi possível segmentar o PnL por categoria: ${err}`);
+    }
+
+    return {
+      freeBalance: freeCash.toFixed(2),
+      positionsBalance: totalCurrentValue.toFixed(2),
+      pnlBalance: totalCombinedPnl.toFixed(2),
+      wins,
+      losses,
+      consecutiveLosses,
+      consecutiveWins,
+      cryptoPnl: cryptoNetPnl.toFixed(2),
+      nonCryptoPnl: nonCryptoNetPnl.toFixed(2)
+    };
+  }
+
+  async getPolymarketBalances(): Promise<PolymarketBalances> {
+    const proxyWallet = this.funderAddress;
+
+    // 1. Buscar saldo livre, posições ativas, estatísticas globais e atividade recente em paralelo
+    const [balanceResponse, positionsRes, statsRes, activityRes] = await Promise.all([
+      this.getBalanceAllowance('COLLATERAL'),
+      fetch(`https://data-api.polymarket.com/v2/positions?user=${proxyWallet}`),
+      fetch(`https://data-api.polymarket.com/v2/user-stats?user=${proxyWallet}`),
+      fetch(`https://data-api.polymarket.com/v2/activity?user=${proxyWallet}&limit=500&exclude_deposits_withdrawals=true`)
+    ]);
+
+    const freeCash = (Number(balanceResponse?.balance) || 0) / 1e6;
+    const apiPositions = await positionsRes.json();
+    const userStats = (await statsRes.json()) as any;
+
+    let totalCurrentValue = 0;
+    let unrealizedPnl = 0;
+    const openSlugs = new Set<string>();
+
+    if (Array.isArray(apiPositions)) {
+      for (const pos of apiPositions) {
+        const currentVal = Number(pos.currentValue) || 0;
+        const size = Number(pos.size) || 0;
+        totalCurrentValue += currentVal;
+        unrealizedPnl += Number(pos.cashPnl) || 0;
+
+        const posSlug = pos.slug || pos.marketSlug || pos.eventSlug;
+        if (posSlug && (currentVal > 0.01 || size > 1e-4)) {
+          openSlugs.add(posSlug);
+        }
+      }
+    }
+
+    const realizedPnl = Number(userStats?.data?.all_time_pnl?.realized_pnl) || 0;
+    const totalCombinedPnl = realizedPnl + unrealizedPnl;
+
+    // 2. Processar atividade para calcular Wins, Losses e Segmentar por Cripto vs Restante
+    let wins = 0;
+    let losses = 0;
+    let consecutiveLosses = 0;
+    let consecutiveWins = 0;
+
+    let cryptoNetPnl = 0;
+    let nonCryptoNetPnl = 0;
+
+    try {
+      const activityData = (await activityRes.json()) as any;
+      const items = activityData?.data || activityData;
+
+      if (Array.isArray(items) && items.length > 0) {
+        const sortedItems = [...items].sort((a: any, b: any) => Number(a.timestamp || 0) - Number(b.timestamp || 0));
+
+        const marketNetFlow = new Map<string, number>();
+        const marketTimestamps = new Map<string, number>();
+        const marketIsCrypto = new Map<string, boolean>();
+
+        for (const item of sortedItems) {
+          const slug = item.slug || item.event_slug || item.eventSlug;
+          if (!slug) continue;
+
+          const currentFlow = marketNetFlow.get(slug) || 0;
+          const usdcSize = Number(item.usdc_size ?? item.usdcSize ?? 0);
+          const timestamp = Number(item.timestamp || 0);
+          const side = String(item.side ?? '').toUpperCase();
+          const type = String(item.type ?? '').toUpperCase();
+
+          marketTimestamps.set(slug, timestamp);
+
+          // Usa a tua função auxiliar existente para detetar se é cripto com base no título ou slug
+          const isCrypto = this.isCryptoPosition(item.title, slug, item.event_slug || item.eventSlug);
+          marketIsCrypto.set(slug, isCrypto);
+
+          if (side === 'BUY' || type === 'BUY') {
+            marketNetFlow.set(slug, currentFlow - usdcSize);
+          } else if (
+            side === 'SELL' ||
+            type === 'SELL' ||
+            type === 'REDEEM' ||
+            type === 'MERGE' ||
+            type === 'POSITION_MERGE'
+          ) {
+            marketNetFlow.set(slug, currentFlow + usdcSize);
+          }
+        }
+
+        const sortedMarkets = Array.from(marketNetFlow.entries()).sort((a, b) => {
+          const timeA = marketTimestamps.get(a[0]) || 0;
+          const timeB = marketTimestamps.get(b[0]) || 0;
+          return timeA - timeB;
+        });
+
+        for (const [slug, netFlow] of sortedMarkets) {
+          const isCryptoMarket = marketIsCrypto.get(slug) || false;
+
+          // Acumula o PnL líquido realizado/de fluxo por categoria
+          if (isCryptoMarket) {
+            cryptoNetPnl += netFlow;
+          } else {
+            nonCryptoNetPnl += netFlow;
+          }
+
+          // Evita contar mercados ainda abertos como derrota antes de encerrarem
+          if (openSlugs.has(slug)) {
+            continue;
+          }
+
+          // Ignora ruído microscópico próximo de zero
+          if (Math.abs(netFlow) < 1e-4) {
+            continue;
+          }
+
+          if (netFlow > 0) {
             wins++;
             consecutiveWins++;
             consecutiveLosses = 0;
