@@ -893,7 +893,7 @@ export class SmartMoneyService {
       },
     };
   }
-
+  
   async subscribePositionPricesWithExecution(
     realPositions: Map<string, TradePositions>,
     options: {
@@ -916,6 +916,7 @@ export class SmartMoneyService {
     const dryRun = options.dryRun ?? false;
 
     const lastActivityMap = new Map<string, number>();
+    const lastKnownPriceMap = new Map<string, { price: number; at: number }>();
 
     const internalHandler = async (posKey: string, currentPrice: number, pnlPercent: number) => {
       lastActivityMap.set(posKey, Date.now());
@@ -933,6 +934,10 @@ export class SmartMoneyService {
       }
 
       console.log(`[SmartMoneyService] 📈 [WS Preço Unificado] ${posKey} | Entrada: $${position.avgEntryPrice.toFixed(4)} | Atual: $${currentPrice.toFixed(4)} | PnL: ${pnlPercent >= 0 ? '+' : ''}${pnlPercent.toFixed(2)}%`);
+
+      if (currentPrice > 0.01 && currentPrice < 0.99) {
+        lastKnownPriceMap.set(posKey, { price: currentPrice, at: Date.now() });
+      }
 
       // Dispara o callback de atualização de preço para a UI/Logs
       options.onPriceUpdate?.(posKey, currentPrice, pnlPercent);
@@ -1117,6 +1122,7 @@ export class SmartMoneyService {
           options.onPositionClosed?.(exitTrade, result, pnlPercent);
           realPositions.delete(posKey);
           lastActivityMap.delete(posKey);
+          lastKnownPriceMap.delete(posKey);
         }
       }
     };
@@ -1162,22 +1168,21 @@ export class SmartMoneyService {
             // 2. Fallback para a API Gamma ou verificação de expiração de tempo
             if (!fetchSuccess && marketSlug) {
               try {
-
-
                 const marketInfo: GammaMarket | null = await this.gammaApiClient.getMarketBySlug(marketSlug);
 
-                const isMarketClosedGamma = marketInfo && marketInfo.closed;
+                const isMarketClosedGamma = Boolean(marketInfo && marketInfo.closed);
                 const marketEndDate = position.endDate ? new Date(position.endDate).getTime() : 0;
+                const elapsedSinceEndMs = marketEndDate > 0 ? Date.now() - marketEndDate : 0;
                 const isTimeExpired = marketEndDate > 0 && Date.now() >= marketEndDate;
 
                 if (isMarketClosedGamma || isTimeExpired) {
                   let winningOutcome: string | null = null;
 
-                  if (marketInfo && marketInfo.outcomes && marketInfo.outcomePrices) {
+                  if (marketInfo?.outcomes && marketInfo?.outcomePrices) {
                     const outcomes = marketInfo.outcomes;
-                    const prices = marketInfo.outcomePrices;
+                    const prices = marketInfo.outcomePrices.map((p: unknown) => Number(p));
                     for (let i = 0; i < outcomes.length; i++) {
-                      if (prices[i] >= 0.99) {
+                      if (Number.isFinite(prices[i]) && prices[i] >= 0.95) {
                         winningOutcome = outcomes[i];
                         break;
                       }
@@ -1185,18 +1190,38 @@ export class SmartMoneyService {
                   }
 
                   const userOutcome = position.outcome ? position.outcome.toLowerCase() : '';
-                  const isWinner = winningOutcome ? (winningOutcome.toLowerCase() === userOutcome) : false;
+                  const lastKnown = lastKnownPriceMap.get(posKey);
 
-                  freshPrice = isWinner ? 1.0 : 0.0;
-                  fetchSuccess = true;
-
-                  console.log(`🏁 [SDK Gamma / Timeout Fallback] Mercado ${marketSlug} fechado/expirado. Vencedor: ${winningOutcome || 'N/D'} | Nossa escolha: ${position.outcome} -> ${isWinner ? 'VITÓRIA (1.0)' : 'DERROTA (0.0)'}`);
+                  if (winningOutcome) {
+                    const isWinner = winningOutcome.toLowerCase() === userOutcome;
+                    freshPrice = isWinner ? 1.0 : 0.0;
+                    fetchSuccess = true;
+                    console.log(
+                      `🏁 [SDK Gamma / Timeout Fallback] Mercado ${marketSlug} fechado/expirado. Vencedor: ${winningOutcome} | Nossa escolha: ${position.outcome} -> ${isWinner ? 'VITÓRIA (1.0)' : 'DERROTA (0.0)'}`
+                    );
+                  } else if (elapsedSinceEndMs < 90_000) {
+                    // Ainda dentro da janela de resolução após o fecho: aguarda o vencedor oficial sem assumir derrota
+                    console.log(
+                      `⏳ [SDK Gamma / Timeout Fallback] ${marketSlug} sem vencedor oficial ainda (${Math.round(elapsedSinceEndMs / 1000)}s após o fecho). A aguardar resolução...`
+                    );
+                  } else if (dryRun && lastKnown && lastKnown.price >= 0.97) {
+                    // Em DRY_RUN, se o preço já estava claramente vencedor antes da queda do WS e o Gamma ficou em N/D
+                    freshPrice = 1.0;
+                    fetchSuccess = true;
+                    console.log(
+                      `🧪 [DRY RUN Fallback] ${marketSlug} sem vencedor na Gamma após timeout, mas último preço conhecido era $${lastKnown.price.toFixed(4)} -> assume VITÓRIA (1.0)`
+                    );
+                  } else {
+                    freshPrice = 0.0;
+                    fetchSuccess = true;
+                    console.log(
+                      `🏁 [SDK Gamma / Timeout Fallback] Mercado ${marketSlug} fechado/expirado. Vencedor: N/D | Nossa escolha: ${position.outcome} -> DERROTA (0.0)`
+                    );
+                  }
                 }
               } catch (gammaErr) {
                 console.warn(`[SmartMoneyService] ⚠️ Falha no fallback Gamma para ${posKey}:`, gammaErr);
 
-                // 🛡️ ÚLTIMA LINHA DE DEFESA: Se a API falhou E o mercado já terminou há mais de 5 minutos,
-                // forçamos o fecho a 0.0 para a posição nunca mais prender o bot num loop zombie.
                 const marketEndDate = position.endDate ? new Date(position.endDate).getTime() : 0;
                 if (marketEndDate > 0 && Date.now() > marketEndDate + (5 * 60 * 1000)) {
                   console.warn(`[SmartMoneyService] 🚨 Forçando fecho por timeout de API para mercado zombie: ${posKey}`);

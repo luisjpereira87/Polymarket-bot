@@ -1,5 +1,5 @@
-import { BinanceWsFeed, MoveEvent } from "./binance-ws-feed";
-import { Coin, fetchBook, JsonlLogger, LOG_DIR, MarketResolver, sleep } from "./polymarket-helpers";
+import { BinanceWsFeed, MoveEvent } from "./binance-ws-feed.js";
+import { Coin, fetchBook, JsonlLogger, LOG_DIR, MarketResolver, sleep } from "./polymarket-helpers.js";
 
 
 export interface LagProbeConfig {

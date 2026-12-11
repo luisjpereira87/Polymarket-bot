@@ -204,15 +204,15 @@ let CONFIG = {
   endgameTrading: {
     enabled: process.env.ENDGAME_ENABLED === 'true',
     checkIntervalMs: 2000,
-    maxSecondsLeft: 240,       // 4 min (dá 1 min extra para apanhar o ask antes de colar em 0.99)
-    minSecondsLeft: 18,        // Evita ordens tardias perto do bloqueio do livro
-    minLimitPrice: 0.88,       // Entra mais cedo na subida, onde ainda há liquidez no ask
-    maxLimitPrice: 0.965,      // Teto prático onde ainda sobra margem líquida após fee
-    minAbsZ: 1.45,             // Meio-termo entre 1.2 (ruído) e 1.8 (preço já esgotado)
-    minEdge: 0.003,            // Edge suficiente sem bloquear sinais válidos na faixa 0.90-0.95
-    fee: 0.004,                // Cobertura realista da taker fee nessa faixa de preço
+    maxSecondsLeft: 180,       // 3 min (menos tempo para reversões tardias)
+    minSecondsLeft: 18,
+    minLimitPrice: 0.88,
+    maxLimitPrice: 0.965,
+    minAbsZ: 1.65,             // Filtra sinais fracos perto da abertura
+    minEdge: 0.004,
+    fee: 0.004,
     minTradeSize: 5,
-    maxTradeSize: 6,
+    maxTradeSize: 5,           // Mantém o risco controlado face à banca atual
     capitalPercentage: 0.05,
   },
 
@@ -854,6 +854,17 @@ const realPositions = new Map<string, TradePositions>();
 async function setupSmartMoney(sdk: PolymarketSDK) {
   if (CONFIG.smartMoney.enabled) {
     initializeSmartMoney(sdk);
+
+    // 2. Atualiza a lista de carteiras do Smart Money automaticamente a cada 2 horas
+    const TWO_HOURS_MS = 2 * 60 * 60 * 1000;
+
+    setInterval(async () => {
+      log('INFO', '⏰ A verificar rotação de carteiras de Smart Money...');
+
+      await refreshWalletCache(sdk)
+      log('INFO', '✅ Rotação de Smart Money concluída com sucesso.');
+
+    }, TWO_HOURS_MS);
   }
 }
 
@@ -2320,38 +2331,6 @@ async function setupPortfolioManager(sdk: PolymarketSDK) {
   setTimeout(runSyncCycle, SYNC_INTERVAL_MS);
 }
 
-function calculateDynamicTradeAmount__(
-  availableBalance: number,
-  config: {
-    capitalPercentage?: number; // Ex: 0.05 para 5% do capital
-    minTradeSize?: number;      // Ex: 10 USDC (piso mínimo)
-    maxTradeSize?: number;   // Ex: 50 USDC (teto máximo)
-  } = {}
-): number {
-  const percentage = config.capitalPercentage ?? 0.05; // Default: 5% da banca por trade
-  const minSize = config.minTradeSize ?? 10;           // Piso padrão
-  const maxSize = config.maxTradeSize ?? 50;       // Teto padrão
-
-  // Se o saldo detetado for zero ou negativo, retorna o mínimo de segurança ou 0
-  if (!availableBalance || availableBalance <= 0) {
-    return minSize;
-  }
-
-  // 1. Calcula o valor bruto baseado na percentagem da banca
-  let calculatedAmount = availableBalance * percentage;
-
-  // 2. Aplica os limites de segurança (Clamp entre minTradeSize e maxSizePerTrade)
-  calculatedAmount = Math.max(minSize, Math.min(calculatedAmount, maxSize));
-
-  // 3. Salvaguarda final: Nunca podes gastar mais do que o saldo real disponível
-  if (calculatedAmount > availableBalance) {
-    calculatedAmount = availableBalance;
-  }
-
-  // Retorna arredondado a 2 casas decimais para evitar problemas de precisão com moedas fiat/USDC
-  return Math.round(calculatedAmount * 100) / 100;
-}
-
 function calculateDynamicTradeAmount(
   availableBalance: number,
   consecutiveLosses: number,
@@ -2501,19 +2480,6 @@ async function main() {
   await setupPriceMonitor(sdk);
   await setupMarketMaking(sdk);
   await setupEndgameTrading(sdk);
-
-  // 2. Atualiza a lista de carteiras do Smart Money automaticamente a cada 2 horas
-  const TWO_HOURS_MS = 2 * 60 * 60 * 1000;
-  const TEN_MINUTES = 5 * 60 * 1000
-  const THIRTY_MINUTES = 30 * 60 * 1000
-
-  setInterval(async () => {
-    log('INFO', '⏰ A verificar rotação de carteiras de Smart Money...');
-
-    await refreshWalletCache(sdk)
-    log('INFO', '✅ Rotação de Smart Money concluída com sucesso.');
-
-  }, TWO_HOURS_MS);
 
   setInterval(() => {
     updateDashboard();

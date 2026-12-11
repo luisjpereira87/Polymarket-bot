@@ -80,6 +80,7 @@ export class EndgameTradingService {
     private lastAskAgeMs: number | null = null;
     private lastAskError: string | null = null;
     private lastWsDiag: string = 'no_book';
+    private lastZByCoinDir = new Map<string, { z: number; at: number }>();
 
     constructor(
         tradingService: TradingService,
@@ -276,6 +277,21 @@ export class EndgameTradingService {
         const z = sdPrice > 0 ? Math.abs(spot - open) / sdPrice : 0;
 
         const minAbsZ = config.minAbsZ ?? 2.0;
+
+        const zKey = `${coin}:${direction}`;
+        const prevZEntry = this.lastZByCoinDir.get(zKey);
+        this.lastZByCoinDir.set(zKey, { z, at: Date.now() });
+
+        const maxZDrop = 0.30;
+        if (prevZEntry && Date.now() - prevZEntry.at <= 15_000 && prevZEntry.z - z > maxZDrop) {
+            this.logEndgameSkip(
+                coin,
+                'z_a_cair',
+                `dir=${direction.toUpperCase()} z=${z.toFixed(2)} (prev=${prevZEntry.z.toFixed(2)}) drop=${(prevZEntry.z - z).toFixed(2)}>${maxZDrop.toFixed(2)} rem=${secondsLeft.toFixed(0)}s`
+            );
+            return false;
+        }
+
         if (z < minAbsZ) {
             this.logEndgameSkip(
                 coin,
