@@ -374,6 +374,7 @@ export interface PassiveQuotingConfig {
   availableCash?: () => number;
   onReserveCash?: (amountUsd: number) => void;
   onReleaseCash?: (amountUsd: number) => void;
+  maxUnhedgedShares?: number;
 }
 
 export interface PassivePairMergeEvent {
@@ -1221,8 +1222,8 @@ export class PassiveQuotingEngine {
           const inv = this.inventories.get(order.slug);
 
           if (!isDryRun && order.orderId && order.tokenId) {
-            const repriceMinAgeMs = 60_000;
-            const repriceThreshold = 0.015;
+            const repriceMinAgeMs = 90_000;
+            const repriceThreshold = 0.02;
             const bookEntry = this.bookCache.get(order.tokenId);
             const wsMaxStaleMs = config.wsMaxStaleMs ?? 15_000;
             const freshBook =
@@ -1259,8 +1260,13 @@ export class PassiveQuotingEngine {
               }
 
               const priceDiff = Math.abs(targetPrice - order.price);
-              if (priceDiff >= repriceThreshold && targetPrice >= minQuotePrice && targetPrice <= maxQuotePrice) {
-                this.suppressedLegUntil.set(`${order.slug}:${order.side}`, Date.now() + 30_000);
+              if (
+                priceDiff >= repriceThreshold &&
+                targetPrice !== order.price &&
+                targetPrice >= minQuotePrice &&
+                targetPrice <= maxQuotePrice
+              ) {
+                this.suppressedLegUntil.set(`${order.slug}:${order.side}`, Date.now() + 120_000);
                 await this.cancelOrder(
                   order,
                   `Repricing: ordem $${order.price.toFixed(3)} -> alvo $${targetPrice.toFixed(3)} (diff $${priceDiff.toFixed(3)})`
@@ -1325,7 +1331,11 @@ export class PassiveQuotingEngine {
         const missingOutcome: 'Yes' | 'No' = missingSide === 'BUY_YES' ? 'Yes' : 'No';
         if (this.closingOrphans.has(`${inv.slug}-${missingOutcome === 'Yes' ? 'No' : 'Yes'}`)) continue;
 
-        const missingShares = Math.floor(Math.abs(diff));
+        const maxUnhedgedShares = Math.max(minOrderShares, config.maxUnhedgedShares ?? minOrderShares);
+        const rawMissingShares = Math.floor(Math.abs(diff));
+        if (rawMissingShares < minOrderShares) continue;
+
+        const missingShares = Math.min(rawMissingShares, maxUnhedgedShares);
         if (missingShares < minOrderShares) continue;
 
         if ((this.suppressedLegUntil.get(`${inv.slug}:${missingSide}`) ?? 0) > Date.now()) {
@@ -2186,6 +2196,24 @@ export class PassiveQuotingEngine {
         }
 
         const existingSideShares = outcome === 'Yes' ? inv.yesShares : inv.noShares;
+
+        // Se o inventário em memória está inflacionado face à posição real, corrige para baixo
+        if (!(config.dryRun ?? true) && existingSideShares > shares + 1e-4) {
+          const ratio = shares / existingSideShares;
+          if (outcome === 'Yes') {
+            inv.yesShares = Number(shares.toFixed(4));
+            inv.yesCostUsd = Number((inv.yesCostUsd * ratio).toFixed(4));
+          } else {
+            inv.noShares = Number(shares.toFixed(4));
+            inv.noCostUsd = Number((inv.noCostUsd * ratio).toFixed(4));
+          }
+          console.log(
+            'PASSIVE_MM',
+            `🔧 Inventário ajustado para posição real: ${slug} [${outcome} ${existingSideShares.toFixed(2)} -> ${shares.toFixed(2)}]`
+          );
+          continue;
+        }
+
         if (existingSideShares >= shares - 1e-4) {
           continue;
         }
@@ -2326,10 +2354,9 @@ export class PassiveQuotingEngine {
             if (!resolvedSlug && tokenId) {
               try {
                 const url = `https://gamma-api.polymarket.com/markets?clob_token_ids=${encodeURIComponent(tokenId)}`;
-                const res = await fetch(url);
-                if (res.ok) {
-                  const data = await res.json();
-                  const m = Array.isArray(data) ? data[0] : null;
+                const data = await this.safeFetchJson<any[]>(url);
+                const m = Array.isArray(data) ? data[0] : null;
+                if (m) {
                   if (m?.slug) {
                     resolvedSlug = String(m.slug).trim();
                     const rawTokens = m?.clobTokenIds;
@@ -2504,10 +2531,9 @@ export class PassiveQuotingEngine {
     if (!inv.yesTokenId || !inv.noTokenId) {
       try {
         const url = `https://gamma-api.polymarket.com/markets?slug=${encodeURIComponent(inv.slug)}`;
-        const res = await fetch(url);
-        if (res.ok) {
-          const data = await res.json();
-          const market = Array.isArray(data) ? data[0] : null;
+        const data = await this.safeFetchJson<any[]>(url);
+        const market = Array.isArray(data) ? data[0] : null;
+        if (market) {
           const rawTokens = market?.clobTokenIds;
           const tokenIds: string[] = Array.isArray(rawTokens)
             ? rawTokens.map((t: unknown) => String(t ?? '').trim()).filter(Boolean)
@@ -2533,6 +2559,18 @@ export class PassiveQuotingEngine {
     const tokensToWatch = [inv.yesTokenId, inv.noTokenId].filter((t): t is string => Boolean(t));
     if (tokensToWatch.length > 0) {
       this.subscribeAssets(tokensToWatch);
+    }
+  }
+
+  private async safeFetchJson<T = unknown>(url: string): Promise<T | null> {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      const raw = await res.text();
+      if (!raw || !raw.trim()) return null;
+      return JSON.parse(raw) as T;
+    } catch {
+      return null;
     }
   }
 }
