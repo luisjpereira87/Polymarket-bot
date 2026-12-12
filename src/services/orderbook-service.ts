@@ -111,4 +111,41 @@ export class OrderbookService {
             return null;
         }
     }
+
+    private async fetchBookCached(tokenId: string): Promise<any | null> {
+        const now = Date.now();
+        const cached = this.cache.get(tokenId);
+        if (cached && now - cached.timestamp <= this.cacheTtlMs) {
+            return cached.data;
+        }
+
+        const response = await fetch(`https://clob.polymarket.com/book?token_id=${tokenId}`);
+        if (!response.ok) {
+            return null;
+        }
+
+        const bookData = (await response.json()) as any;
+        this.cache.set(tokenId, { data: bookData, timestamp: now });
+        return bookData;
+    }
+
+    async getBestAskPrice(tokenId: string): Promise<number | null> {
+        try {
+            const bookData = await this.fetchBookCached(tokenId);
+            const asks = bookData?.asks;
+
+            if (!asks || asks.length === 0) {
+                return null;
+            }
+
+            // Ordenar os asks por preço ascendente para encontrar o menor (o vendedor mais baixo)
+            const sortedAsks = [...asks].sort((a: any, b: any) => Number(a.price) - Number(b.price));
+            const bestAskPrice = Number(sortedAsks[0].price);
+
+            return isNaN(bestAskPrice) ? null : bestAskPrice;
+        } catch (error) {
+            console.error(`[OrderbookService] ❌ Erro ao obter best ask para ${tokenId}:`, (error as Error).message);
+            return null;
+        }
+    }
 }

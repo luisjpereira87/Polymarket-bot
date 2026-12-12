@@ -960,7 +960,7 @@ export class SmartMoneyService {
 
       // 4. CORREÇÃO: O mercado só fecha por data se o tempo expirou E o preço já estiver resolvido 
       // (evita fechar a -18% só porque a hora teórica do evento passou por uns minutos).
-      const isMarketClosed = isPriceResolved || (isTimeExpired && (currentPrice >= 0.90 || currentPrice <= 0.10));
+      const isMarketClosed = isPriceResolved || (isTimeExpired && (currentPrice >= 0.985 || currentPrice <= 0.015));
 
       const strategy = String(position.strategy || '').toUpperCase();
       const isEndgameShort = strategy === 'ENDGAME_TRADING';
@@ -973,7 +973,8 @@ export class SmartMoneyService {
       if (isEndgameShort) {
         // Exemplo: corta se o preço do contrato cair <= $0.50 (evita ir a $0.00)
         isStopLoss = currentPrice > 0 && currentPrice <= 0.65;
-        isTakeProfitTarget = currentPrice >= 0.98;
+        //isTakeProfitTarget = currentPrice >= 0.98;
+        isTakeProfitTarget = false;
       } else if (isEndgameLong) {
         // Exemplo: corta se o consenso cair abaixo de $0.62; realiza lucro cedo em >= $0.97
         isStopLoss = currentPrice > 0 && currentPrice <= 0.62;
@@ -1055,7 +1056,7 @@ export class SmartMoneyService {
             timestamp: Date.now(),
             isSmartMoney: true,
             endDate: position.endDate,
-            strategy: 'SMART_MONEY'
+            strategy: position.strategy || 'SMART_MONEY',
           };
 
           if (options.executeTradeHandler) {

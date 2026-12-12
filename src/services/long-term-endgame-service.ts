@@ -1,5 +1,7 @@
-import { GammaMarket, MarketSearchParams } from '../clients/gamma-api.js';
+import { GammaApiClient, GammaMarket } from '../clients/gamma-api.js';
+import { OrderbookService } from './orderbook-service.js';
 import { SmartMoneyTrade } from './smart-money-service.js';
+import { TradingService } from './trading-service.js';
 
 export interface LongTermEndgameConfig {
     enabled: boolean;
@@ -19,18 +21,6 @@ export interface LongTermEndgameConfig {
 
 export type LongTermEndgameCallback = (trade: SmartMoneyTrade, result: any) => Promise<void> | void;
 
-export interface GammaApiClientLike {
-    getMarkets: (params?: MarketSearchParams) => Promise<GammaMarket[]>;
-}
-
-export interface OrderbookServiceLike {
-    getBestBidPrice: (tokenId: string) => Promise<number | null>;
-    getBestAskPrice?: (tokenId: string) => Promise<number | null>;
-    getOrderBook?: (tokenId: string) => Promise<{
-        bids?: Array<{ price: string | number; size: string | number }>;
-        asks?: Array<{ price: string | number; size: string | number }>;
-    } | null>;
-}
 
 export class LongTermEndgameService {
     private timer: NodeJS.Timeout | null = null;
@@ -38,8 +28,9 @@ export class LongTermEndgameService {
     private seenOutcomeKeys = new Set<string>();
 
     constructor(
-        private readonly gammaApiClient: GammaApiClientLike,
-        private readonly orderbookService: OrderbookServiceLike
+        private readonly gammaApiClient: GammaApiClient,
+        private readonly orderbookService: OrderbookService,
+        private readonly tradingService: TradingService
     ) { }
 
     public start(
@@ -137,6 +128,12 @@ export class LongTermEndgameService {
             let booksCheckedCount = 0;
             let signalsEmitted = 0;
 
+            let noBookCount = 0;
+            let belowMinCount = 0;
+            let aboveMaxCount = 0;
+            let wideSpreadCount = 0;
+            const nearMisses: string[] = [];
+
             for (const market of markets) {
                 if (activeCount >= maxOpenPositions) break;
 
@@ -175,23 +172,53 @@ export class LongTermEndgameService {
 
                     booksCheckedCount++;
                     const book = await this.getBookPrices(tokenId);
-                    if (!book || book.bestAsk === null || book.bestBid === null) continue;
+                    if (!book || book.bestAsk === null || book.bestBid === null) {
+                        noBookCount++;
+                        continue;
+                    }
 
                     const { bestBid, bestAsk } = book;
-                    if (bestAsk < minPrice || bestAsk > maxPrice) continue;
-
                     const spread = Number((bestAsk - bestBid).toFixed(4));
-                    if (spread < 0 || spread > maxSpread) continue;
 
+                    if (bestAsk < minPrice) {
+                        belowMinCount++;
+                        if (bestAsk >= minPrice - 0.05 && nearMisses.length < 5) {
+                            nearMisses.push(`${slug}[${outcome}] ask=$${bestAsk.toFixed(3)} spr=${spread.toFixed(3)}`);
+                        }
+                        continue;
+                    }
+
+                    if (bestAsk > maxPrice) {
+                        aboveMaxCount++;
+                        if (bestAsk <= maxPrice + 0.04 && nearMisses.length < 5) {
+                            nearMisses.push(`${slug}[${outcome}] ask=$${bestAsk.toFixed(3)} spr=${spread.toFixed(3)}`);
+                        }
+                        continue;
+                    }
+
+                    if (spread < 0 || spread > maxSpread) {
+                        wideSpreadCount++;
+                        if (nearMisses.length < 5) {
+                            nearMisses.push(`${slug}[${outcome}] ask=$${bestAsk.toFixed(3)} spr=${spread.toFixed(3)}`);
+                        }
+                        continue;
+                    }
+
+                    const limitPrice = this.roundTick(Math.min(maxPrice, bestAsk + 0.005));
                     const shares = Math.floor((tradeSizeUsd / bestAsk) * 100) / 100;
                     if (shares <= 0) continue;
+
+                    // Na CLOB da Polymarket em LIVE, ordens abaixo de 5 shares ou ~$1 podem ser rejeitadas
+                    if (!isDryRun && (shares < 5 || shares * limitPrice < 1.0)) {
+                        continue;
+                    }
 
                     const syntheticTrade: SmartMoneyTrade = {
                         traderAddress: `LongTermEndgame-${slug}`,
                         marketSlug: slug,
                         side: 'BUY',
                         size: shares,
-                        price: bestAsk,
+                        price: limitPrice,
                         tokenId,
                         conditionId: market.conditionId,
                         traderName: `LongTerm Endgame (${outcome})`,
@@ -202,6 +229,28 @@ export class LongTermEndgameService {
                         strategy: 'LONG_TERM_ENDGAME',
                     };
 
+                    let orderResult: any = {
+                        success: true,
+                        orderId: `dry_lt_endgame_${Date.now()}`,
+                        simulated: true,
+                    };
+
+                    if (!isDryRun) {
+                        orderResult = await this.placeLiveOrder({
+                            tokenId,
+                            price: limitPrice,
+                            shares,
+                        });
+
+                        if (!orderResult?.success) {
+                            console.warn(
+                                'LONG_TERM_ENDGAME',
+                                `⚠️ [LIVE] Falha na ordem em ${slug} (${outcome}): ${orderResult?.errorMsg ?? 'erro desconhecido'}`
+                            );
+                            continue;
+                        }
+                    }
+
                     this.seenOutcomeKeys.add(seenKey);
                     activeCount++;
                     signalsEmitted++;
@@ -209,15 +258,10 @@ export class LongTermEndgameService {
                     const hoursLeft = ((endMs - nowMs) / (1000 * 60 * 60)).toFixed(1);
                     console.log(
                         'LONG_TERM_ENDGAME',
-                        `🎯 ${isDryRun ? '[DRY RUN] ' : ''}${slug} (${outcome}) | ask=$${bestAsk.toFixed(3)} bid=$${bestBid.toFixed(3)} spread=${spread.toFixed(3)} | ${shares} sh | fecha em ${hoursLeft}h`
+                        `🎯 ${isDryRun ? '[DRY RUN] ' : '🟢 [LIVE] '}${slug} (${outcome}) | ask=$${bestAsk.toFixed(3)} lim=$${limitPrice.toFixed(3)} spread=${spread.toFixed(3)} | ${shares} sh | fecha em ${hoursLeft}h`
                     );
 
-                    await callbacks.onTrade(syntheticTrade, {
-                        success: true,
-                        orderId: isDryRun ? `dry_lt_endgame_${Date.now()}` : undefined,
-                        simulated: isDryRun,
-                    });
-
+                    await callbacks.onTrade(syntheticTrade, orderResult);
                     break;
                 }
             }
@@ -226,6 +270,14 @@ export class LongTermEndgameService {
                 'LONG_TERM_ENDGAME',
                 `📊 Scan concluído: ${markets.length} mercados lidos | ${inWindowCount} na janela/volume | ${booksCheckedCount} livros consultados | ${signalsEmitted} sinal(is).`
             );
+
+            if (booksCheckedCount > 0 && signalsEmitted === 0) {
+                const nearStr = nearMisses.length > 0 ? ` | Próximos: ${nearMisses.join(' ; ')}` : '';
+                console.log(
+                    'LONG_TERM_ENDGAME',
+                    `🔎 Motivos (66/n livros): semLivro=${noBookCount}, <$${minPrice.toFixed(2)}=${belowMinCount}, >$${maxPrice.toFixed(2)}=${aboveMaxCount}, spread>${maxSpread}=${wideSpreadCount}${nearStr}`
+                );
+            }
         } catch (err) {
             console.error('LONG_TERM_ENDGAME', `❌ Erro no scan: ${(err as Error).message}`);
         } finally {
@@ -263,28 +315,27 @@ export class LongTermEndgameService {
             let bestBid: number | null = null;
             let bestAsk: number | null = null;
 
-            if (typeof this.orderbookService.getBestBidPrice === 'function') {
-                const bid = await this.orderbookService.getBestBidPrice(tokenId);
-                if (typeof bid === 'number' && Number.isFinite(bid) && bid > 0 && bid < 1) {
-                    bestBid = bid;
-                }
+
+            const bid = Number(await this.orderbookService.getBestBidPrice(tokenId));
+            if (Number.isFinite(bid) && bid > 0 && bid < 1) {
+                bestBid = bid;
             }
 
-            if (typeof this.orderbookService.getBestAskPrice === 'function') {
-                const ask = await this.orderbookService.getBestAskPrice(tokenId);
-                if (typeof ask === 'number' && Number.isFinite(ask) && ask > 0 && ask < 1) {
-                    bestAsk = ask;
-                }
-            } else if (typeof this.orderbookService.getOrderBook === 'function') {
-                const book = await this.orderbookService.getOrderBook(tokenId);
-                const topAsk = Number(book?.asks?.[0]?.price);
-                const topBid = Number(book?.bids?.[0]?.price);
-                if (Number.isFinite(topAsk) && topAsk > 0 && topAsk < 1) bestAsk = topAsk;
-                if (bestBid === null && Number.isFinite(topBid) && topBid > 0 && topBid < 1) bestBid = topBid;
+            const ask = Number(await this.orderbookService.getBestAskPrice(tokenId));
+            if (Number.isFinite(ask) && ask > 0 && ask < 1) {
+                bestAsk = ask;
+            }
+
+            if (bestBid === null && bestAsk === null) {
+                return null;
             }
 
             return { bestBid, bestAsk };
-        } catch {
+        } catch (err) {
+            console.warn(
+                'LONG_TERM_ENDGAME',
+                `⚠️ Erro ao obter preços do livro para ${tokenId.slice(-8)}: ${(err as Error).message}`
+            );
             return null;
         }
     }
@@ -316,4 +367,57 @@ export class LongTermEndgameService {
             /\b(bitcoin|ethereum|solana)\b/.test(q)
         );
     }
+
+    private isSportsOrMatchMarket(slug: string, question = '', tags: string[] = []): boolean {
+        const s = slug.toLowerCase();
+        const q = question.toLowerCase();
+        const joinedTags = tags.join(' ').toLowerCase();
+
+        if (
+            /^(wta|atp|itf|cs2|lol|dota2|nba|nhl|nfl|mlb|fiba|ucl|uel|epl|laliga|seriea|bundesliga|ligue1|ufc|boxing|cricket|rugby|f1|motogp|crint)-/i.test(s)
+        ) {
+            return true;
+        }
+
+        if (/(^|-)vs(-|$)/i.test(s) || /\bvs\.?\b/i.test(q)) {
+            return true;
+        }
+
+        return /\b(sports?|basketball|football|soccer|tennis|esports?|cricket|rugby|mma|ufc|boxing)\b/.test(joinedTags);
+    }
+
+    private async placeLiveOrder(params: {
+        tokenId: string;
+        price: number;
+        shares: number;
+    }): Promise<{ success: boolean; errorMsg?: string; orderId?: string }> {
+        const anyTrading = this.tradingService as any;
+
+        if (typeof anyTrading.createMarketOrder === 'function') {
+            return anyTrading.createMarketOrder({
+                tokenId: params.tokenId,
+                side: 'BUY',
+                amount: params.shares,
+                price: params.price,
+                orderType: 'FAK',
+            });
+        }
+
+        if (typeof anyTrading.createLimitOrder === 'function') {
+            return anyTrading.createLimitOrder({
+                tokenId: params.tokenId,
+                side: 'BUY',
+                price: params.price,
+                size: params.shares,
+                orderType: 'FAK',
+            });
+        }
+
+        return { success: false, errorMsg: 'Método de execução não disponível no TradingService' };
+    }
+
+    private roundTick(price: number): number {
+        return Math.round(price * 100) / 100;
+    }
+
 }

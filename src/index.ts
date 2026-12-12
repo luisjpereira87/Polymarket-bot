@@ -336,7 +336,7 @@ export class PolymarketSDK {
 
     this.endgameTrading = new EndgameTradingService(this.tradingService, this.markets, this.binance, this.orderbook, this.realtime);
   
-    this.longTermEndgame = new LongTermEndgameService(this.gammaApi, this.orderbook);
+    this.longTermEndgame = new LongTermEndgameService(this.gammaApi, this.orderbook, this.tradingService);
   }
 
   // ===== Static Factory Methods =====
