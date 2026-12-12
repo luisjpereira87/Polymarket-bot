@@ -16,6 +16,7 @@ export interface EndgameTradingConfig {
     minLimitPrice?: number;        // ex: 0.88
     maxLimitPrice?: number;        // ex: 0.97
     minAbsZ?: number;              // ex: 2.0 (distância mínima à abertura em desvios)
+    minBodyRatio?: number;         // ex: 0.45 (proporção mínima |spot - open| / (high - low))
     minEdge?: number;              // ex: 0.015
     fee?: number;                  // ex: 0.01
     isCanTrade: () => boolean;
@@ -249,6 +250,8 @@ export class EndgameTradingService {
         const cur: any = klines[klines.length - 1];
         const restOpen = Number(cur.open);
         const restSpot = Number(cur.close);
+        const klineHigh = Number(cur.high);
+        const klineLow = Number(cur.low);
         if (!isFinite(restOpen) || !isFinite(restSpot) || restOpen <= 0 || restSpot <= 0) {
             this.logEndgameSkip(coin, 'klines_invalidas', `open=${cur.open} close=${cur.close}`);
             return false;
@@ -262,6 +265,20 @@ export class EndgameTradingService {
         const spot = wsSpot ?? restSpot;
         const open = wsOpen ?? restOpen;
         const spotSource = wsSpot !== null ? `WS(${wsAgeMs.toFixed(0)}ms)` : 'REST';
+        const effectiveHigh = isFinite(klineHigh) ? Math.max(klineHigh, open, spot) : Math.max(open, spot);
+        const effectiveLow = isFinite(klineLow) && klineLow > 0 ? Math.min(klineLow, open, spot) : Math.min(open, spot);
+        const candleRange = effectiveHigh - effectiveLow;
+        const bodyRatio = candleRange > 0 ? Math.abs(spot - open) / candleRange : 1;
+        const minBodyRatio = config.minBodyRatio ?? 0.45;
+
+        if (candleRange > 0 && bodyRatio < minBodyRatio) {
+            this.logEndgameSkip(
+                coin,
+                'corpo_fino',
+                `bodyRatio=${bodyRatio.toFixed(2)}/${minBodyRatio.toFixed(2)} range=${candleRange.toFixed(2)} spot=${spot.toFixed(2)}(${spotSource}) open=${open.toFixed(2)} rem=${secondsLeft.toFixed(0)}s`
+            );
+            return false;
+        }
 
         const sigma = await this.getSigmaPerSec(symbol);
         if (!isFinite(sigma) || sigma <= 0) {

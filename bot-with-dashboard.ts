@@ -204,11 +204,12 @@ let CONFIG = {
   endgameTrading: {
     enabled: process.env.ENDGAME_ENABLED === 'true',
     checkIntervalMs: 2000,
-    maxSecondsLeft: 180,       // 3 min (menos tempo para reversões tardias)
+    maxSecondsLeft: 300,       // 3 min (menos tempo para reversões tardias)
     minSecondsLeft: 18,
     minLimitPrice: 0.88,
     maxLimitPrice: 0.965,
     minAbsZ: 1.65,             // Filtra sinais fracos perto da abertura
+    minBodyRatio: 0.45,        // Evita candles finos / com muita indefinição
     minEdge: 0.004,
     fee: 0.004,
     minTradeSize: 5,
