@@ -490,7 +490,7 @@ export class EndgameTradingService {
                     isSmartMoney: false,
                     endDate: new Date(ord.windowEndMs),
                     outcome: ord.outcome,
-                    strategy: 'DIRECT_TRADING',
+                    strategy: 'ENDGAME_TRADING',
                 };
                 console.log(
                     'ENDGAME',
