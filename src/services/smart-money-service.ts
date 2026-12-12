@@ -127,7 +127,7 @@ export interface SmartMoneyTrade {
   isSmartMoney: boolean;
   smartMoneyInfo?: SmartMoneyWallet;
   endDate: Date;
-  strategy: 'SMART_MONEY' | 'DIRECT_TRADING' | 'MARKET_MAKING';
+  strategy: 'SMART_MONEY' | 'DIRECT_TRADING' | 'MARKET_MAKING' | 'ENDGAME_TRADING' | 'LONG_TERM_ENDGAME';
 }
 
 /**
@@ -907,8 +907,7 @@ export class SmartMoneyService {
       executeTradeHandler?: (trade: SmartMoneyTrade, result: OrderResult) => void;
     } = {}
   ): Promise<{ id: string; unsubscribe: () => void }> {
-    //const takeProfit = options.takeProfitPercent ?? 100.0;
-    const takeProfit = 25.0;
+    const takeProfit = options.takeProfitPercent ?? 100.0;
     const stopLoss = options.stopLossPercent ?? -50.0;
     //const stopLoss = -40.0;
     const maxDurationMs = options.maxTradeDurationMinutes ? options.maxTradeDurationMinutes * 60 * 1000 : null;
@@ -949,17 +948,6 @@ export class SmartMoneyService {
       // 🛡️ DEFESA 2: Avaliação do Período de Graça
       const isWithinGracePeriod = age < gracePeriodMs;
 
-      /**
-      // Verificação de expiração temporal e fecho de mercado
-      const isTimeout = maxDurationMs !== null && age >= maxDurationMs;
-      const marketEndDate = (position as any).endDate;
-      const isMarketExpired = marketEndDate && now >= new Date(marketEndDate).getTime();
-
-      // 🛡️ Validação estrita de Preço Resolvido (Evita falsos fechos com $0.00 de liquidez vazia)
-      const isPriceResolved = currentPrice >= 0.99 || (currentPrice <= 0.01 && !isWithinGracePeriod);
-      const isMarketClosed = isMarketExpired || isPriceResolved;
-      **/
-
       // 1. Timeout por duração máxima do trade
       const isTimeout = maxDurationMs !== null && age >= maxDurationMs;
 
@@ -974,76 +962,31 @@ export class SmartMoneyService {
       // (evita fechar a -18% só porque a hora teórica do evento passou por uns minutos).
       const isMarketClosed = isPriceResolved || (isTimeExpired && (currentPrice >= 0.90 || currentPrice <= 0.10));
 
+      const strategy = String(position.strategy || '').toUpperCase();
+      const isEndgameShort = strategy === 'ENDGAME_TRADING';
+      const isEndgameLong = strategy === 'LONG_TERM_ENDGAME';
 
-      // 📈 GESTÃO DE PATAMARES EM ESCADA (TRAILING FLOOR DINÂMICO)
-      if (position.lockedFloor === undefined) {
-        position.lockedFloor = -1; // -1 significa sem piso trancado ainda (permite stop-loss normal)
+      // Regras padrão (ou ajustadas por estratégia)
+      let isTakeProfitTarget = pnlPercent >= takeProfit;
+      let isStopLoss = pnlPercent <= stopLoss;
+
+      if (isEndgameShort) {
+        // Exemplo: corta se o preço do contrato cair <= $0.50 (evita ir a $0.00)
+        isStopLoss = currentPrice > 0 && currentPrice <= 0.65;
+        isTakeProfitTarget = currentPrice >= 0.98;
+      } else if (isEndgameLong) {
+        // Exemplo: corta se o consenso cair abaixo de $0.62; realiza lucro cedo em >= $0.97
+        isStopLoss = currentPrice > 0 && currentPrice <= 0.62;
+        isTakeProfitTarget = currentPrice >= 0.97;
       }
 
-      // Calcula o preço máximo possível ($1.00) e o ganho percentual máximo teórico a partir da entrada
-      const entryPrice = position.avgEntryPrice;
-      const maxPossiblePrice = 1.00;
-      const maxPossibleGainPct = ((maxPossiblePrice - entryPrice) / entryPrice) * 100;
-
-      // Definimos os degraus da escada de forma proporcional ao potencial do ativo:
-      // - Se o potencial for grande (ex: entrou a $0.20 -> max gain +400%), os degraus normais funcionam bem.
-      // - Se o potencial for curto (ex: entrou a $0.70 -> max gain +42%), a escada adapta-se.
-
-      /**
-      const thresholdLevel4 = Math.min(100, maxPossibleGainPct * 0.80); // 80% do caminho para o topo
-      const thresholdLevel3 = Math.min(75,  maxPossibleGainPct * 0.60); // 60% do caminho
-      const thresholdLevel2 = Math.min(50,  maxPossibleGainPct * 0.40); // 40% do caminho
-      const thresholdLevel1 = Math.min(25,  maxPossibleGainPct * 0.20); // 20% do caminho (ou protege no breakeven)
-
-      if (pnlPercent >= thresholdLevel4 && position.lockedFloor < (thresholdLevel3)) {
-        position.lockedFloor = Math.floor(thresholdLevel3);
-        console.log(`🚀 [Escada Dinâmica] ${posKey} atingiu o topo (${pnlPercent.toFixed(1)}%)! Piso trancado nos +${position.lockedFloor}%.`);
-      } else if (pnlPercent >= thresholdLevel3 && position.lockedFloor < (thresholdLevel2)) {
-        position.lockedFloor = Math.floor(thresholdLevel2);
-        console.log(`📈 [Escada Dinâmica] ${posKey} subiu bem (${pnlPercent.toFixed(1)}%)! Piso trancado nos +${position.lockedFloor}%.`);
-      } else if (pnlPercent >= thresholdLevel2 && position.lockedFloor < (thresholdLevel1)) {
-        position.lockedFloor = Math.floor(thresholdLevel1);
-        console.log(`📈 [Escada Dinâmica] ${posKey} progrediu (${pnlPercent.toFixed(1)}%)! Piso trancado nos +${position.lockedFloor}%.`);
-      } else if (pnlPercent >= thresholdLevel1 && position.lockedFloor < 0) {
-        position.lockedFloor = 0; // Breakeven
-        console.log(`🛡 [Escada Dinâmica] ${posKey} atingiu o primeiro patamar (${pnlPercent.toFixed(1)}%). Piso seguro trancado no Breakeven (0%).`);
-      }
-      **/
-      /**
-      // Degraus alargados para absorver a volatilidade agressiva de cripto
-      const thresholdHigh = Math.min(100, maxPossibleGainPct * 0.70); 
-      const thresholdMid = Math.min(50, maxPossibleGainPct * 0.45);   
-
-      if (pnlPercent >= thresholdHigh && position.lockedFloor < thresholdMid) {
-        position.lockedFloor = Math.floor(thresholdMid);
-        console.log(`🚀 [Escada Cripto] ${posKey} pumpou forte (${pnlPercent.toFixed(1)}%). Piso de lucro trancado em +${position.lockedFloor}%.`);
-      } else if (pnlPercent >= thresholdMid && position.lockedFloor < 0) {
-        // Só tranca no breakeven (0%) se o ativo já tiver dado uma margem muito confortável
-        position.lockedFloor = 0; 
-        console.log(`🛡 [Escada Cripto] ${posKey} consolidou ganhos (${pnlPercent.toFixed(1)}%). Piso trancado no Breakeven.`);
-      }
-      **/
-      const posWithFloor = position as { lockedFloor?: number };
-      const floorValue = posWithFloor.lockedFloor ?? -1;
-
-      // Regras voluntárias de saída (Sujeitas ao Período de Graça)
-      const isTakeProfitTarget = pnlPercent >= takeProfit;
-      const isFloorTriggered = floorValue >= 0 && pnlPercent <= floorValue && pnlPercent >= 0;
-      const isStopLoss = pnlPercent <= stopLoss;
-
-      // 🎯 SE AINDA ESTIVER NO PERÍODO DE GRAÇA, ignora Stop-Loss e Trailing Floor,
-      // mas PERMITE fecho se o mercado expirou/resolveu ou deu Timeout.
       const effectiveStopLoss = isWithinGracePeriod ? false : isStopLoss;
-      const effectiveFloor = isWithinGracePeriod ? false : isFloorTriggered;
       const effectiveTakeProfit = isWithinGracePeriod ? false : isTakeProfitTarget;
 
-      //const shouldExit = effectiveTakeProfit || effectiveFloor || effectiveStopLoss || isTimeout || isMarketClosed;
-      //const shouldExit =  effectiveStopLoss || isTimeout || isMarketClosed;
-      const shouldExit = isTimeout || isMarketClosed || effectiveTakeProfit;
+      const shouldExit = isTimeout || isMarketClosed || effectiveTakeProfit || effectiveStopLoss;
 
       if (shouldExit) {
         let actionType = '🎯 Take-Profit';
-        if (effectiveFloor) actionType = `🛡️ Trailing Escada (Fecho no piso de +${position.lockedFloor}%)`;
         if (effectiveStopLoss) actionType = '🛑 Stop-Loss';
         if (isTimeout) actionType = '⏰ Timeout (Tempo Limite)';
         if (isMarketClosed) actionType = '🏁 Mercado Fechado / Resolvido';

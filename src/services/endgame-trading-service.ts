@@ -414,7 +414,7 @@ export class EndgameTradingService {
             isSmartMoney: false,
             endDate: new Date(windowEndMs),
             outcome: targetToken.outcome,
-            strategy: 'DIRECT_TRADING',
+            strategy: 'ENDGAME_TRADING',
         };
 
         if (isDryRun) {
