@@ -1220,7 +1220,8 @@ export class PassiveQuotingEngine {
           }
 
           const inv = this.inventories.get(order.slug);
-
+          
+          /** 
           if (!isDryRun && order.orderId && order.tokenId) {
             const repriceMinAgeMs = 90_000;
             const repriceThreshold = 0.02;
@@ -1275,7 +1276,7 @@ export class PassiveQuotingEngine {
               }
             }
           }
-
+          **/
           const oppositeSide: 'BUY_YES' | 'BUY_NO' = order.side === 'BUY_YES' ? 'BUY_NO' : 'BUY_YES';
           const hasOppositeOpen = Array.from(this.orders.values()).some(
             (o) => o.id !== order.id && o.slug === order.slug && o.status === 'OPEN' && o.side === oppositeSide
