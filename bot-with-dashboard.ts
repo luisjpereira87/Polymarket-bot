@@ -204,7 +204,7 @@ let CONFIG = {
   endgameTrading: {
     enabled: process.env.ENDGAME_ENABLED === 'true',
     checkIntervalMs: 2000,
-    maxSecondsLeft: 300,       // 3 min (menos tempo para reversões tardias)
+    maxSecondsLeft: 180,       // 3 min (menos tempo para reversões tardias)
     minSecondsLeft: 18,
     minLimitPrice: 0.88,
     maxLimitPrice: 0.965,
@@ -222,7 +222,7 @@ let CONFIG = {
     scanIntervalMs: 5 * 60 * 1000,
     minHoursUntilEnd: 6,
     maxDaysUntilEnd: 7,
-    minPrice: 0.82,
+    minPrice: 0.65,
     maxPrice: 0.92,
     maxSpread: 0.025,
     minVolumeUsd: 15000,

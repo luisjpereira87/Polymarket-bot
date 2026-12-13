@@ -143,6 +143,12 @@ export class LongTermEndgameService {
                 if (excludeShortTermCrypto && this.isShortTermCrypto(slug, market.question)) {
                     continue;
                 }
+                
+                /**
+                if (this.isSportsOrMatchMarket(slug, market.question, market.tags ?? [])) {
+                    continue;
+                }
+                **/
 
                 if (!market.endDate) continue;
                 const endMs = new Date(market.endDate as string | Date).getTime();

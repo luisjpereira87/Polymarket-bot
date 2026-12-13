@@ -295,6 +295,7 @@ export class EndgameTradingService {
 
         const minAbsZ = config.minAbsZ ?? 2.0;
 
+        /** 
         const zKey = `${coin}:${direction}`;
         const prevZEntry = this.lastZByCoinDir.get(zKey);
         this.lastZByCoinDir.set(zKey, { z, at: Date.now() });
@@ -308,7 +309,7 @@ export class EndgameTradingService {
             );
             return false;
         }
-
+        **/
         if (z < minAbsZ) {
             this.logEndgameSkip(
                 coin,

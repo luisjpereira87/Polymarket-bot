@@ -893,7 +893,7 @@ export class SmartMoneyService {
       },
     };
   }
-  
+
   async subscribePositionPricesWithExecution(
     realPositions: Map<string, TradePositions>,
     options: {
@@ -916,6 +916,8 @@ export class SmartMoneyService {
 
     const lastActivityMap = new Map<string, number>();
     const lastKnownPriceMap = new Map<string, { price: number; at: number }>();
+    const peakPriceMap = new Map<string, number>();
+    const trailingArmedSet = new Set<string>();
 
     const internalHandler = async (posKey: string, currentPrice: number, pnlPercent: number) => {
       lastActivityMap.set(posKey, Date.now());
@@ -936,6 +938,10 @@ export class SmartMoneyService {
 
       if (currentPrice > 0.01 && currentPrice < 0.99) {
         lastKnownPriceMap.set(posKey, { price: currentPrice, at: Date.now() });
+
+        const prevPeak = peakPriceMap.get(posKey);
+        const nextPeak = prevPeak !== undefined ? Math.max(prevPeak, currentPrice) : currentPrice;
+        peakPriceMap.set(posKey, nextPeak);
       }
 
       // Dispara o callback de atualização de preço para a UI/Logs
@@ -959,7 +965,6 @@ export class SmartMoneyService {
       const isPriceResolved = currentPrice >= 0.999 || (currentPrice <= 0.001 && !isWithinGracePeriod);
 
       // 4. CORREÇÃO: O mercado só fecha por data se o tempo expirou E o preço já estiver resolvido 
-      // (evita fechar a -18% só porque a hora teórica do evento passou por uns minutos).
       const isMarketClosed = isPriceResolved || (isTimeExpired && (currentPrice >= 0.985 || currentPrice <= 0.015));
 
       const strategy = String(position.strategy || '').toUpperCase();
@@ -969,25 +974,43 @@ export class SmartMoneyService {
       // Regras padrão (ou ajustadas por estratégia)
       let isTakeProfitTarget = pnlPercent >= takeProfit;
       let isStopLoss = pnlPercent <= stopLoss;
+      let isTrailingStop = false;
 
       if (isEndgameShort) {
-        // Exemplo: corta se o preço do contrato cair <= $0.50 (evita ir a $0.00)
-        isStopLoss = currentPrice > 0 && currentPrice <= 0.65;
-        //isTakeProfitTarget = currentPrice >= 0.98;
+        isStopLoss = currentPrice > 0 && currentPrice <= 0.40;
         isTakeProfitTarget = false;
       } else if (isEndgameLong) {
-        // Exemplo: corta se o consenso cair abaixo de $0.62; realiza lucro cedo em >= $0.97
-        isStopLoss = currentPrice > 0 && currentPrice <= 0.62;
-        isTakeProfitTarget = currentPrice >= 0.97;
+        const trailingActivationPct = 20; // Ativa proteção após +20% de lucro
+        const trailingDrawdownPct = 10;   // Dispara se recuar 10% desde o pico
+        const peakPrice = peakPriceMap.get(posKey) ?? currentPrice;
+        const peakPnlPct = ((peakPrice - position.avgEntryPrice) / position.avgEntryPrice) * 100;
+        const drawdownFromPeakPct = peakPrice > 0 ? ((peakPrice - currentPrice) / peakPrice) * 100 : 0;
+
+        // 🔔 Log único quando o Trailing Stop arma pela primeira vez
+        if (!isWithinGracePeriod && peakPnlPct >= trailingActivationPct && !trailingArmedSet.has(posKey)) {
+          trailingArmedSet.add(posKey);
+          const triggerPrice = peakPrice * (1 - trailingDrawdownPct / 100);
+          console.log(
+            `🛡️ [SmartMoneyService] Trailing Stop ARMADO em ${posKey} | Entrada: $${position.avgEntryPrice.toFixed(4)} | Pico: $${peakPrice.toFixed(4)} (+${peakPnlPct.toFixed(1)}%) | Gatilho inicial: $${triggerPrice.toFixed(4)}`
+          );
+        }
+
+        isStopLoss = currentPrice > 0 && currentPrice <= 0.40;
+        isTrailingStop =
+          peakPnlPct >= trailingActivationPct && drawdownFromPeakPct >= trailingDrawdownPct;
+        isTakeProfitTarget = pnlPercent >= 45; // Teto máximo caso suba direto sem recuar
       }
 
       const effectiveStopLoss = isWithinGracePeriod ? false : isStopLoss;
       const effectiveTakeProfit = isWithinGracePeriod ? false : isTakeProfitTarget;
+      const effectiveTrailingStop = isWithinGracePeriod ? false : isTrailingStop;
 
-      const shouldExit = isTimeout || isMarketClosed || effectiveTakeProfit || effectiveStopLoss;
+      const shouldExit =
+        isTimeout || isMarketClosed || effectiveTakeProfit || effectiveTrailingStop || effectiveStopLoss;
 
       if (shouldExit) {
         let actionType = '🎯 Take-Profit';
+        if (effectiveTrailingStop) actionType = '📉 Trailing Stop';
         if (effectiveStopLoss) actionType = '🛑 Stop-Loss';
         if (isTimeout) actionType = '⏰ Timeout (Tempo Limite)';
         if (isMarketClosed) actionType = '🏁 Mercado Fechado / Resolvido';
@@ -1067,6 +1090,8 @@ export class SmartMoneyService {
           realPositions.delete(posKey);
           lastActivityMap.delete(posKey);
           lastKnownPriceMap.delete(posKey);
+          peakPriceMap.delete(posKey);
+          trailingArmedSet.delete(posKey);
         }
       }
     };
