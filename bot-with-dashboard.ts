@@ -1208,7 +1208,7 @@ async function setupPriceMonitor(sdk: PolymarketSDK) {
 
   const TAKE_PROFIT_PCT = CONFIG.risk?.takeProfitPercent || 100.0;
   const STOP_LOSS_PCT = CONFIG.risk?.stopLossPercent || -50.0;
-  sdk.smartMoney.subscribePositionPricesWithExecution(realPositions, {
+  sdk.positionExit.subscribePositionPricesWithExecution(realPositions, {
     takeProfitPercent: TAKE_PROFIT_PCT,
     stopLossPercent: STOP_LOSS_PCT,
     maxTradeDurationMinutes: 24 * 60,
