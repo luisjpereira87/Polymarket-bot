@@ -239,6 +239,7 @@ import { LongTermEndgameService } from './services/long-term-endgame-service.js'
 import { PassiveMarketMakingService, PassiveQuotingEngine } from './services/market-making-service.js';
 import { MarketService } from './services/market-service.js';
 import { OrderbookService } from './services/orderbook-service.js';
+import { PositionExitService } from './services/position-exit-service.js';
 import { RealtimeServiceV2 } from './services/realtime-service-v2.js';
 import { SmartMoneyService } from './services/smart-money-service.js';
 import { TradingService } from './services/trading-service.js';
@@ -271,6 +272,8 @@ export class PolymarketSDK {
   public readonly passiveQuotingEngine: PassiveQuotingEngine;
   public readonly endgameTrading: EndgameTradingService;
   public readonly longTermEndgame: LongTermEndgameService;
+
+  public readonly positionExit: PositionExitService;
 
   // Initialization state
   private _initialized = false;
@@ -335,8 +338,10 @@ export class PolymarketSDK {
     this.passiveQuotingEngine = new PassiveQuotingEngine(this.orderbook, this.tradingService);
 
     this.endgameTrading = new EndgameTradingService(this.tradingService, this.markets, this.binance, this.orderbook, this.realtime);
-  
+
     this.longTermEndgame = new LongTermEndgameService(this.gammaApi, this.orderbook, this.tradingService);
+
+    this.positionExit = new PositionExitService(this.realtime, this.tradingService, this.orderbook, this.gammaApi);
   }
 
   // ===== Static Factory Methods =====

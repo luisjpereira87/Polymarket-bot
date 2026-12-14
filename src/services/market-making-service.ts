@@ -131,7 +131,7 @@ export class PassiveMarketMakingService {
           continue;
         }
 
-        if (this.isSportsOrMatchMarket(slug, market.question, market.tags ?? [])) {
+        if (this.isSportsOrMatchMarket(slug, market.question, market.tags ?? [], market)) {
           stats.sportsOrLive++;
           continue;
         }
@@ -305,22 +305,62 @@ export class PassiveMarketMakingService {
     return cryptoSlugPatterns.some((rx) => rx.test(s)) || /\bcrypto\b/.test(joinedTags) || /\bcrypto\b/.test(q);
   }
 
-  private isSportsOrMatchMarket(slug: string, question = '', tags: string[] = []): boolean {
-    const s = slug.toLowerCase();
-    const q = question.toLowerCase();
+  private isSportsOrMatchMarket(
+    slug: string,
+    question = '',
+    tags: string[] = [],
+    market?: any
+  ): boolean {
+    const s = String(slug || '').toLowerCase();
+    const q = String(question || '').toLowerCase();
     const joinedTags = tags.join(' ').toLowerCase();
 
+    // 1. Sinais explícitos da Gamma API (quando o objeto market é passado)
+    if (market) {
+      const feeType = String(market.feeType || '').toLowerCase();
+      const sportsMarketType = String(market.sportsMarketType || '').toLowerCase();
+      const event = Array.isArray(market.events) ? market.events[0] : undefined;
+      const seriesSlug = String(event?.seriesSlug || '').toLowerCase();
+
+      if (
+        Boolean(sportsMarketType) ||
+        Boolean(market.gameStartTime) ||
+        Boolean(event?.gameId) ||
+        Boolean(market.marketMetadata?.opticOddsFixtureId) ||
+        feeType.includes('sport') ||
+        /\b(copa|cup|league|liga|serie|bundesliga|champions|nba|nfl|mlb|nhl|atp|wta|ufc)\b/.test(seriesSlug)
+      ) {
+        return true;
+      }
+    }
+
+    // 2. Prefixos de ligas, taças e modalidades
     if (
-      /^(wta|atp|itf|cs2|lol|dota2|nba|nhl|nfl|mlb|fiba|ucl|uel|epl|laliga|seriea|bundesliga|ligue1|ufc|boxing|cricket|rugby|f1|motogp|crint)-/i.test(s)
+      /^(wta|atp|itf|cs2|lol|dota2|nba|nhl|nfl|mlb|wnba|ncaa|fiba|euroleague|ucl|uel|uecl|epl|efl|facup|laliga|cdr|seriea|coppa|bundesliga|dfb|ligue1|mls|eredivisie|ligaportugal|ufc|mma|boxing|cricket|rugby|f1|motogp|crint)-/i.test(
+        s
+      )
     ) {
       return true;
     }
 
-    if (/(^|-)vs(-|$)/i.test(s) || /\bvs\.?\b/i.test(q)) {
+    // 3. Padrão típico da Polymarket para confrontos desportivos com data: <comp>-<teamA>-<teamB>-YYYY-MM-DD
+    if (/^[a-z0-9]{2,12}-[a-z0-9]{2,6}-[a-z0-9]{2,6}-\d{4}-\d{2}-\d{2}(-|$)/i.test(s)) {
       return true;
     }
 
-    return /\b(sports?|basketball|football|soccer|tennis|esports?|cricket|rugby|mma|ufc|boxing)\b/.test(joinedTags);
+    // 4. Confrontos diretos com "vs" ou regras de tempo regulamentar no texto
+    if (
+      /(^|-)vs(-|$)/i.test(s) ||
+      /\bvs\.?\b/i.test(q) ||
+      /\b(90 minutes of regular play|overtime|penalty shootout|clean sheet|both teams to score)\b/i.test(q)
+    ) {
+      return true;
+    }
+
+    // 5. Tags
+    return /\b(sports?|basketball|football|soccer|tennis|esports?|cricket|rugby|mma|ufc|boxing|hockey|baseball)\b/.test(
+      joinedTags
+    );
   }
 }
 
@@ -1220,7 +1260,7 @@ export class PassiveQuotingEngine {
           }
 
           const inv = this.inventories.get(order.slug);
-          
+
           /** 
           if (!isDryRun && order.orderId && order.tokenId) {
             const repriceMinAgeMs = 90_000;
