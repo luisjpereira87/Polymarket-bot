@@ -234,7 +234,7 @@ export class PositionExitService {
 
         return {
             shouldExit:
-                isTimeout ||
+                //isTimeout ||
                 isMarketClosed ||
                 effectiveTakeProfit ||
                 effectiveTrailingStop ||
