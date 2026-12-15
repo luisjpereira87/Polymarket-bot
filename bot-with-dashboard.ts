@@ -223,7 +223,7 @@ let CONFIG = {
     minHoursUntilEnd: 6,
     maxDaysUntilEnd: 7,
     minPrice: 0.65,
-    maxPrice: 0.92,
+    maxPrice: 0.85,
     maxSpread: 0.025,
     minVolumeUsd: 15000,
     maxPages: 3,

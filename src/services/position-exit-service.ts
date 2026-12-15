@@ -349,7 +349,7 @@ export class PositionExitService {
     private resolveActionLabel(evaluation: ExitEvaluation): string {
         if (evaluation.effectiveTrailingStop) return '🪜 Step Trailing Limit';
         if (evaluation.effectiveStopLoss) return '🛑 Stop-Loss';
-        if (evaluation.isTimeout) return '⏰ Timeout (Tempo Limite)';
+        //if (evaluation.isTimeout) return '⏰ Timeout (Tempo Limite)';
         if (evaluation.isMarketClosed) return '🏁 Mercado Fechado / Resolvido';
         return '🎯 Take-Profit';
     }
