@@ -17,6 +17,7 @@ export interface LongTermEndgameConfig {
     maxOpenPositions?: number;    // ex.: 5
     tradeSizeUsd?: number;        // ex.: 5
     excludeShortTermCrypto?: boolean; // ex.: true para não sobrepor ao Endgame de 15m
+    excludeSports?: boolean; 
 }
 
 export type LongTermEndgameCallback = (trade: SmartMoneyTrade, result: any) => Promise<void> | void;
@@ -114,6 +115,7 @@ export class LongTermEndgameService {
             const minVolumeUsd = config.minVolumeUsd ?? 15000;
             const tradeSizeUsd = config.tradeSizeUsd ?? 5;
             const excludeShortTermCrypto = config.excludeShortTermCrypto ?? true;
+            const excludeSports = config.excludeSports ?? true;
             const isDryRun = config.dryRun ?? true;
 
             console.log('LONG_TERM_ENDGAME', '🔍 A pesquisar mercados de longa duração...');
@@ -144,7 +146,7 @@ export class LongTermEndgameService {
                     continue;
                 }
 
-                if (this.isSportsOrMatchMarket(slug, market.question, market.tags ?? [], market)) {
+                if (excludeSports && this.isSportsOrMatchMarket(slug, market.question, market.tags ?? [], market)) {
                     continue;
                 }
 

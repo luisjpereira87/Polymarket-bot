@@ -211,6 +211,7 @@ export class PositionExitService {
         let isTrailingStop = false;
         let stepLimitFillPrice: number | null = null;
 
+        /** 
         if (isEndgameShort) {
             isStopLoss = currentPrice > 0 && currentPrice <= 0.40;
             isTakeProfitTarget = false;
@@ -225,6 +226,37 @@ export class PositionExitService {
             isTrailingStop = evalLong.isTrailingStop;
             stepLimitFillPrice = evalLong.stepLimitFillPrice;
             isStopLoss = currentPrice > 0 && currentPrice <= 0.40;
+            isTakeProfitTarget = pnlPercent >= 45;
+        }
+        **/
+
+        const symmetricStopPrice = 2 * position.avgEntryPrice - 1;
+
+        if (isEndgameShort) {
+            // Em cripto curto, dá pelo menos 15% (ou 12 cêntimos) de folga para não sair em ruído de spread
+            const maxTightStopShort = Math.min(
+                position.avgEntryPrice * 0.85,
+                position.avgEntryPrice - 0.12
+            );
+            const dynamicStopShort = Math.max(0.45, Math.min(symmetricStopPrice, maxTightStopShort));
+
+            isStopLoss = currentPrice > 0 && currentPrice <= dynamicStopShort;
+            isTakeProfitTarget = false;
+        } else if (isEndgameLong) {
+            const maxTightStopLong = position.avgEntryPrice * 0.90;
+            const dynamicStopLong = Math.max(0.45, Math.min(symmetricStopPrice, maxTightStopLong));
+
+            const evalLong = await this.evaluateEndgameLongSteps(
+                ctx,
+                posKey,
+                position,
+                currentPrice,
+                isWithinGracePeriod
+            );
+
+            isTrailingStop = evalLong.isTrailingStop;
+            stepLimitFillPrice = evalLong.stepLimitFillPrice;
+            isStopLoss = currentPrice > 0 && currentPrice <= dynamicStopLong;
             isTakeProfitTarget = pnlPercent >= 45;
         }
 
@@ -606,7 +638,7 @@ export class PositionExitService {
 
             if (state.activeOrderId) {
                 try {
-                    await this.tradingService.cancelOrder?.(state.activeOrderId);
+                    await this.tradingService.cancelOrder(state.activeOrderId);
                 } catch (cancelErr) {
                     console.warn(
                         `[PositionExitService] ⚠️ Falha ao cancelar ordem limit anterior ${state.activeOrderId}:`,
@@ -616,7 +648,7 @@ export class PositionExitService {
                 state.activeOrderId = null;
             }
 
-            const orderRes: OrderResult | undefined = await this.tradingService.createLimitOrder?.({
+            const orderRes: OrderResult | undefined = await this.tradingService.createLimitOrder({
                 tokenId,
                 side: 'SELL',
                 amount: cleanShares,

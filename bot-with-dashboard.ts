@@ -223,15 +223,16 @@ let CONFIG = {
     minHoursUntilEnd: 6,
     maxDaysUntilEnd: 7,
     minPrice: 0.65,
-    maxPrice: 0.85,
+    maxPrice: 0.90,
     maxSpread: 0.025,
     minVolumeUsd: 15000,
     maxPages: 3,
-    maxOpenPositions: 5,
+    maxOpenPositions: 10,
     minTradeSize: 5,
     maxTradeSize: 5,
     capitalPercentage: 0.05,
     excludeShortTermCrypto: true,
+    excludeSports: false,
   },
 
   dryRun: process.env.DRY_RUN !== 'false',
@@ -373,6 +374,10 @@ function canTradePassiveMM(): boolean {
   }
 
   return true;
+}
+
+function ignoreCanTrade(isCryptoMarket: boolean = false): boolean {
+  return true
 }
 
 function canTrade(isCryptoMarket: boolean = false): boolean {
@@ -1907,7 +1912,7 @@ async function setupEndgameTrading(sdk: PolymarketSDK) {
       minAbsZ: CONFIG.endgameTrading?.minAbsZ ?? 2.0,
       minEdge: CONFIG.endgameTrading?.minEdge ?? 0.015,
       fee: CONFIG.endgameTrading?.fee ?? 0.01,
-      isCanTrade: () => canTrade(true),
+      isCanTrade: () =>  true, //canTrade(true),
       positions: () => realPositions,
     },
     {
@@ -1944,9 +1949,10 @@ async function setupLongTermEndgame(sdk: PolymarketSDK) {
         CONFIG.longTermEndgame
       ),
       excludeShortTermCrypto: CONFIG.longTermEndgame.excludeShortTermCrypto ?? true,
+      excludeSports: CONFIG.longTermEndgame.excludeSports ?? true,
     },
     {
-      isCanTrade: () => canTrade(false),
+      isCanTrade: () => true, //canTrade(false),
       hasActivePosition: (marketSlug: string) => {
         for (const pos of realPositions.values()) {
           if (pos.marketSlug === marketSlug) return true;
