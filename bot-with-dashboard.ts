@@ -216,7 +216,7 @@ let CONFIG = {
     maxTradeSize: 5,           // Mantém o risco controlado face à banca atual
     capitalPercentage: 0.05,
   },
-
+  /**
   longTermEndgame: {
     enabled: process.env.LONG_TERM_ENDGAME_ENABLED === 'true',
     scanIntervalMs: 5 * 60 * 1000,
@@ -233,6 +233,24 @@ let CONFIG = {
     capitalPercentage: 0.05,
     excludeShortTermCrypto: true,
     excludeSports: true,
+  },
+  **/
+  longTermEndgame: {
+    enabled: process.env.LONG_TERM_ENDGAME_ENABLED === 'true',
+    scanIntervalMs: 5 * 60 * 1000,
+    minHoursUntilEnd: 1,       // estava 6 -> apanha mercados a fechar nas próximas horas
+    maxDaysUntilEnd: 14,       // estava 7 -> dobra a janela de eventos futuros
+    minPrice: 0.60,            // estava 0.65 -> abre mais oportunidades (o SL simétrico protege)
+    maxPrice: 0.93,            // estava 0.90 -> inclui favoritos mais seguros
+    maxSpread: 0.04,           // estava 0.025 -> não descarta bons mercados com book ligeiramente aberto
+    minVolumeUsd: 5000,        // estava 15000 -> é aqui que ganhas mais volume de candidatos
+    maxPages: 8,               // estava 3 -> lê muito mais páginas da API da Gamma
+    maxOpenPositions: 10,
+    minTradeSize: 5,
+    maxTradeSize: 5,
+    capitalPercentage: 0.05,
+    excludeShortTermCrypto: true,
+    excludeSports: true, 
   },
 
   dryRun: process.env.DRY_RUN !== 'false',
@@ -1912,7 +1930,7 @@ async function setupEndgameTrading(sdk: PolymarketSDK) {
       minAbsZ: CONFIG.endgameTrading?.minAbsZ ?? 2.0,
       minEdge: CONFIG.endgameTrading?.minEdge ?? 0.015,
       fee: CONFIG.endgameTrading?.fee ?? 0.01,
-      isCanTrade: () =>  true, //canTrade(true),
+      isCanTrade: () => true, //canTrade(true),
       positions: () => realPositions,
     },
     {
