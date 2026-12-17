@@ -232,7 +232,7 @@ let CONFIG = {
     maxTradeSize: 5,
     capitalPercentage: 0.05,
     excludeShortTermCrypto: true,
-    excludeSports: false,
+    excludeSports: true,
   },
 
   dryRun: process.env.DRY_RUN !== 'false',
