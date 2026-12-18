@@ -88,7 +88,7 @@ export interface UserPeriodStats {
   positions: Map<string, TokenPosition>;  // 各 token 持仓
 }
 
-export interface  PeriodLeaderboardEntry {
+export interface PeriodLeaderboardEntry {
   address: string;
   rank: number;
   // Core metrics from official API
@@ -240,7 +240,7 @@ export class WalletService {
   /**
    * Get comprehensive wallet profile with PnL analysis
    */
-  async getWalletProfile(address: string): Promise<WalletProfile> {
+  async getWalletProfile__(address: string): Promise<WalletProfile> {
     const [positions, activities] = await Promise.all([
       this.dataApi.getPositions(address),
       this.dataApi.getActivity(address, { limit: 100 }),
@@ -270,6 +270,43 @@ export class WalletService {
         ? positions.filter((p) => (p.cashPnl || 0) > 0).length / positions.length
         : 0,
       lastActiveAt: lastActivity ? new Date(lastActivity.timestamp) : new Date(0),
+    };
+  }
+
+  async getWalletProfile(address: string): Promise<WalletProfile> {
+    const [positions, activities] = await Promise.all([
+      this.dataApi.getPositions(address),
+      this.dataApi.getActivity(address, { limit: 100 }),
+    ]);
+
+    const unrealizedPnL = positions.reduce((sum, p) => sum + (p.cashPnl || 0), 0);
+    const realizedPnL = positions.reduce((sum, p) => sum + (p.realizedPnl || 0), 0);
+    const totalPnL = unrealizedPnL + realizedPnL;
+
+    const avgPercentPnL =
+      positions.length > 0
+        ? positions.reduce((sum, p) => sum + (p.percentPnl || 0), 0) / positions.length
+        : 0;
+
+    const lastActivity = activities[0];
+    const rawTs = lastActivity?.timestamp ?? 0;
+    const tsMs = rawTs > 1e12 ? rawTs : rawTs * 1000;
+    const lastActiveAt = tsMs > 0 ? new Date(tsMs) : new Date(0);
+
+    return {
+      address,
+      totalPnL,
+      realizedPnL,
+      unrealizedPnL,
+      avgPercentPnL,
+      positionCount: positions.length,
+      tradeCount: activities.filter((a) => a.type === 'TRADE').length,
+      smartScore: this.calculateSmartScore(positions, activities),
+      // Nota: representa apenas o win rate das posições atualmente abertas
+      winRate: positions.length > 0
+        ? positions.filter((p) => (p.cashPnl || 0) > 0).length / positions.length
+        : 0,
+      lastActiveAt,
     };
   }
 

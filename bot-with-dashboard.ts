@@ -250,7 +250,7 @@ let CONFIG = {
     maxTradeSize: 5,
     capitalPercentage: 0.05,
     excludeShortTermCrypto: true,
-    excludeSports: true, 
+    excludeSports: true,
   },
 
   dryRun: process.env.DRY_RUN !== 'false',
@@ -724,7 +724,7 @@ async function agressiveQualifiedWallets(sdk: PolymarketSDK) {
   }
 }
 
-async function whalesQualifiedWallets(sdk: PolymarketSDK): Promise<string[]> {
+async function whalesQualifiedWallets_(sdk: PolymarketSDK): Promise<string[]> {
   try {
     const qualified: string[] = [];
 
@@ -811,6 +811,154 @@ async function whalesQualifiedWallets(sdk: PolymarketSDK): Promise<string[]> {
     }
 
     log('WALLET', `✅ Total de carteiras de elite qualificadas (>70% WR): ${qualified.length}`);
+    return qualified;
+  } catch (err) {
+    log('WARN', `Erro ao carregar Leaderboard de Elite: ${(err as Error).message}`);
+    return [];
+  }
+}
+
+const normalizeAddr = (addr: string) => addr.trim().toLowerCase();
+
+async function whalesQualifiedWallets(sdk: PolymarketSDK): Promise<string[]> {
+  try {
+    const qualified: string[] = [];
+    const seen = new Set<string>();
+
+    // 1. Adicionar carteiras personalizadas (sempre preservadas primeiro)
+    for (const wallet of CONFIG.smartMoney.customWallets ?? []) {
+      const key = normalizeAddr(wallet);
+      if (!seen.has(key)) {
+        seen.add(key);
+        qualified.push(wallet);
+        log('WALLET', `⭐ Carteira personalizada adicionada: ${wallet.slice(0, 10)}...`);
+      }
+    }
+
+    if (!CONFIG.smartMoney.enabled) {
+      return qualified;
+    }
+
+    // 2. Combinar leaderboard 'week' + 'month' (Data API v2)
+    const periods: Array<'week' | 'month'> = ['week', 'month'];
+    const candidates = new Map<
+      string,
+      { address: string; volume: number; periodPnl: number | null; bestRank: number; periodsHit: number }
+    >();
+
+    for (const period of periods) {
+      let list: any[] = [];
+      try {
+        list = await sdk.wallets.getLeaderboardByPeriod(period, CONFIG.smartMoney.topN, 'pnl');
+      } catch (err) {
+        if (period === 'month') {
+          log('INFO', `ℹ️ Leaderboard 'month' indisponível (${(err as Error).message}), a seguir apenas com 'week'.`);
+          continue;
+        }
+        throw err;
+      }
+
+      list.forEach((entry, idx) => {
+        if (!entry?.address) return;
+        const key = normalizeAddr(entry.address);
+        const vol = Number(
+          entry.volume ?? entry.totalVolume ?? entry.amountTraded ?? entry.volumeUsd ?? 0
+        );
+        const rawPeriodPnl = entry.pnl ?? entry.profit ?? entry.periodPnl ?? null;
+        const periodPnl =
+          rawPeriodPnl !== null && Number.isFinite(Number(rawPeriodPnl))
+            ? Number(rawPeriodPnl)
+            : null;
+
+        const prev = candidates.get(key);
+        if (!prev) {
+          candidates.set(key, {
+            address: entry.address,
+            volume: vol,
+            periodPnl,
+            bestRank: idx + 1,
+            periodsHit: 1,
+          });
+        } else {
+          prev.volume = Math.max(prev.volume, vol);
+          if (prev.periodPnl === null && periodPnl !== null) prev.periodPnl = periodPnl;
+          prev.bestRank = Math.min(prev.bestRank, idx + 1);
+          prev.periodsHit += 1;
+        }
+      });
+    }
+
+    // Prioriza quem aparece em mais períodos e tem melhor rank
+    const ordered = Array.from(candidates.values()).sort((a, b) => {
+      if (b.periodsHit !== a.periodsHit) return b.periodsHit - a.periodsHit;
+      return a.bestRank - b.bestRank;
+    });
+
+    log('WALLET', `📊 Leaderboard combinado: ${ordered.length} carteiras únicas para analisar.`);
+
+    // Regras baseadas na Data API v2
+    const MAX_QUALIFIED = 15;
+    const MAX_PROFILE_FETCHES_PER_RUN = 35;
+    const MIN_REQUIRED_PNL = 3000;
+    const MIN_ROI_PERCENT = 1.5;
+    const MAX_ROI_PERCENT = 200; // filtra outliers extremos / pouca amostra
+    const MAX_INACTIVE_HOURS = 168; // 7 dias
+
+    let fetchedCount = 0;
+
+    for (const cand of ordered) {
+      if (qualified.length >= MAX_QUALIFIED) break;
+      if (fetchedCount >= MAX_PROFILE_FETCHES_PER_RUN) {
+        log('INFO', `⏸️ Limite de ${MAX_PROFILE_FETCHES_PER_RUN} perfis consultados atingido neste ciclo.`);
+        break;
+      }
+
+      const key = normalizeAddr(cand.address);
+      if (seen.has(key)) continue;
+
+      const profile: WalletProfile | null = await sdk.wallets.getWalletProfile(cand.address);
+      fetchedCount += 1;
+
+      const periodPnl = cand.periodPnl ?? 0;
+      const periodRoi = cand.volume > 0 ? (periodPnl / cand.volume) * 100 : 0;
+
+      // Telemetria do perfil (apenas posições abertas)
+      const openPosWinRate = profile ? (profile.winRate > 1 ? profile.winRate : profile.winRate * 100) : 0;
+      const smartScore = profile?.smartScore ?? 0;
+      const openPositions = profile?.positionCount ?? 0;
+
+      const lastActiveMs = profile?.lastActiveAt ? new Date(profile.lastActiveAt).getTime() : 0;
+      const hoursSinceLastActive = lastActiveMs > 0 ? (Date.now() - lastActiveMs) / (1000 * 60 * 60) : NaN;
+      const hasValidActivityTs =
+        Number.isFinite(hoursSinceLastActive) && hoursSinceLastActive >= 0 && hoursSinceLastActive < 100_000;
+
+      const isProfitableV2 = periodPnl >= MIN_REQUIRED_PNL;
+      const hasHealthyRoiV2 = periodRoi >= MIN_ROI_PERCENT && periodRoi <= MAX_ROI_PERCENT;
+      const isRecentlyActive = hasValidActivityTs ? hoursSinceLastActive <= MAX_INACTIVE_HOURS : true;
+
+      log(
+        'INFO',
+        `Wallet ${cand.address.slice(0, 8)} (rank#${cand.bestRank}, hits=${cand.periodsHit}) -> PnL_v2: $${periodPnl.toLocaleString()} | ROI_v2: ${periodRoi.toFixed(1)}% | Vol: $${cand.volume.toLocaleString()} | OpenPos: ${openPositions} (WR aberto: ${openPosWinRate.toFixed(0)}%) | Score: ${smartScore} | Inativo: ${hasValidActivityTs ? `${hoursSinceLastActive.toFixed(0)}h` : 'N/A'}`
+      );
+
+      if (isProfitableV2 && hasHealthyRoiV2 && isRecentlyActive) {
+        seen.add(key);
+        qualified.push(cand.address);
+        log(
+          'WALLET',
+          `🐋 🔥 Baleia Qualificada (v2): ${cand.address.slice(0, 10)}... (rank#${cand.bestRank}, hits=${cand.periodsHit} | PnL_v2: $${periodPnl.toLocaleString()} | ROI_v2: ${periodRoi.toFixed(1)}%)`
+        );
+      } else {
+        log(
+          'INFO',
+          `❌ Rejeitada: PnLOK=${isProfitableV2}, ROIOK=${hasHealthyRoiV2} (${periodRoi.toFixed(1)}%), ActiveOK=${isRecentlyActive}`
+        );
+      }
+
+      await new Promise((r) => setTimeout(r, 250));
+    }
+
+    log('WALLET', `✅ Total de carteiras qualificadas: ${qualified.length}`);
     return qualified;
   } catch (err) {
     log('WARN', `Erro ao carregar Leaderboard de Elite: ${(err as Error).message}`);
