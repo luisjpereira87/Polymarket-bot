@@ -1352,7 +1352,7 @@ async function initializeSmartMoney(sdk: PolymarketSDK) {
       maxSlippage: CONFIG.smartMoney.maxSlippage || 0.05,
       minTradeSize: CONFIG.smartMoney.minTradeSize || 10,
       delay: CONFIG.smartMoney.delay || 0,
-      isCanTrade: () => canTrade(false),
+      isCanTrade: () =>  true, //canTrade(false),
       positions: () => realPositions,
       dryRun: isDryRun,
       minWhaleOrderValueUSD: CONFIG.smartMoney.minWhaleOrderValueUSD || 1000,
