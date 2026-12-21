@@ -203,8 +203,24 @@ export class PositionExitService {
             isPriceResolved || (isTimeExpired && (currentPrice >= 0.985 || currentPrice <= 0.015));
 
         const strategy = String(position.strategy || '').toUpperCase();
+        const isSmartMoney = strategy === 'SMART_MONEY';
         const isEndgameShort = strategy === 'ENDGAME_TRADING';
         const isEndgameLong = strategy === 'LONG_TERM_ENDGAME';
+
+        // Guard: SMART_MONEY nunca fecha antecipadamente por SL, TP ou Trailing Stop.
+        // Só sai quando a baleia vende (copy trading) ou quando o mercado fecha/resolve.
+        if (isSmartMoney) {
+            return {
+                shouldExit: isMarketClosed,
+                isTimeout,
+                isMarketClosed,
+                effectiveTakeProfit: false,
+                effectiveTrailingStop: false,
+                effectiveStopLoss: false,
+                stepLimitFillPrice: null,
+                age,
+            };
+        }
 
         let isTakeProfitTarget = pnlPercent >= ctx.takeProfit;
         let isStopLoss = pnlPercent <= ctx.stopLoss;
