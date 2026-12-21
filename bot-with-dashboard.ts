@@ -85,7 +85,7 @@ let CONFIG = {
     minTradeSize: 5.0,         // 🚨 CRÍTICO: Baixado de 10 para 1.0 (Não descarta ordens pequenas!)
     maxTradeSize: 10.0,
     delay: 200,                // Reduzido de 500ms para 200ms de latência
-    minWhaleOrderValueUSD: 500,
+    minWhaleOrderValueUSD: 100,//500,
     minTradeValueUSD: 5.0,
     customWallets: [
       '0xc2e7800b5af46e6093872b177b7a5e7f0563be51',
@@ -938,7 +938,7 @@ async function whalesQualifiedWallets(sdk: PolymarketSDK): Promise<string[]> {
 
       log(
         'INFO',
-        `Wallet ${cand.address.slice(0, 8)} (rank#${cand.bestRank}, hits=${cand.periodsHit}) -> PnL_v2: $${periodPnl.toLocaleString()} | ROI_v2: ${periodRoi.toFixed(1)}% | Vol: $${cand.volume.toLocaleString()} | OpenPos: ${openPositions} (WR aberto: ${openPosWinRate.toFixed(0)}%) | Score: ${smartScore} | Inativo: ${hasValidActivityTs ? `${hoursSinceLastActive.toFixed(0)}h` : 'N/A'}`
+        `Wallet ${cand.address} (rank#${cand.bestRank}, hits=${cand.periodsHit}) -> PnL_v2: $${periodPnl.toLocaleString()} | ROI_v2: ${periodRoi.toFixed(1)}% | Vol: $${cand.volume.toLocaleString()} | OpenPos: ${openPositions} (WR aberto: ${openPosWinRate.toFixed(0)}%) | Score: ${smartScore} | Inativo: ${hasValidActivityTs ? `${hoursSinceLastActive.toFixed(0)}h` : 'N/A'}`
       );
 
       if (isProfitableV2 && hasHealthyRoiV2 && isRecentlyActive) {

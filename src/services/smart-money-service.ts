@@ -1623,8 +1623,8 @@ export class SmartMoneyService {
             const bookValidation = await this.orderbookService.validateOrderBookSlippage(
               tokenId,
               usdcAmount,
-              0.75, // maxAllowedPrice (Teto máximo de preço)
-              0.40  // minAllowedPrice (Piso estratégico: entre 40% e 75%)
+              0.95,//0.75, // maxAllowedPrice (Teto máximo de preço)
+              0.20,//0.40  // minAllowedPrice (Piso estratégico: entre 40% e 75%)
             );
 
             if (!bookValidation || !bookValidation.isValid) {
