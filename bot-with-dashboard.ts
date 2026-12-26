@@ -82,10 +82,10 @@ let CONFIG = {
     maxSizePerTrade: 1.5,
 
     maxSlippage: 0.05,         // Subido de 0.03 para 0.05 (Evita rejeitar trades por ligeira variação de preço)
-    minTradeSize: 5.0,         // 🚨 CRÍTICO: Baixado de 10 para 1.0 (Não descarta ordens pequenas!)
+    minTradeSize: 1, //5.0,         // 🚨 CRÍTICO: Baixado de 10 para 1.0 (Não descarta ordens pequenas!)
     maxTradeSize: 10.0,
     delay: 200,                // Reduzido de 500ms para 200ms de latência
-    minWhaleOrderValueUSD: 100,//500,
+    minWhaleOrderValueUSD: 1,//500,
     minTradeValueUSD: 5.0,
     customWallets: [
       '0xc2e7800b5af46e6093872b177b7a5e7f0563be51',
@@ -163,7 +163,7 @@ let CONFIG = {
     maxQuotePrice: 0.85,
     minOrderShares: 5,
     minOrderUsd: 1.05,
-    topN: 25,
+    topN: 100,//25,
 
     maxActiveMarkets: 2,          // Começa com 1 mercado em LIVE
     maxInventoryUsdPerSide: 5.0,
@@ -821,6 +821,165 @@ async function whalesQualifiedWallets_(sdk: PolymarketSDK): Promise<string[]> {
 const normalizeAddr = (addr: string) => addr.trim().toLowerCase();
 
 async function whalesQualifiedWallets(sdk: PolymarketSDK): Promise<string[]> {
+  const qualified: string[] = [];
+  const seen = new Set<string>();
+
+  try {
+    // 1. Carteiras personalizadas preservadas primeiro
+    for (const wallet of CONFIG.smartMoney.customWallets ?? []) {
+      const key = normalizeAddr(wallet);
+      if (!seen.has(key)) {
+        seen.add(key);
+        qualified.push(wallet);
+        log('WALLET', `⭐ Carteira personalizada adicionada: ${wallet.slice(0, 10)}...`);
+      }
+    }
+
+    if (!CONFIG.smartMoney.enabled) {
+      return qualified;
+    }
+
+    type PeriodStats = { pnl: number | null; volume: number; rank: number | null };
+    type Candidate = {
+      address: string;
+      week: PeriodStats;
+      month: PeriodStats;
+      periodsHit: number;
+    };
+
+    const candidates = new Map<string, Candidate>();
+    const periods: Array<'week' | 'month'> = ['week', 'month'];
+    const leaderboardLimit = Math.max(CONFIG.smartMoney.topN, 100); // alarga a amostra para lá do top 50
+
+    for (const period of periods) {
+      let list: any[] = [];
+      try {
+        list = await sdk.wallets.getLeaderboardByPeriod(period, leaderboardLimit, 'pnl');
+      } catch (err) {
+        if (period === 'month') {
+          log('INFO', `ℹ️ Leaderboard 'month' indisponível (${(err as Error).message}), a seguir apenas com 'week'.`);
+          continue;
+        }
+        throw err;
+      }
+
+      list.forEach((entry, idx) => {
+        if (!entry?.address) return;
+        const key = normalizeAddr(entry.address);
+        const vol = Number(
+          entry.volume ?? entry.totalVolume ?? entry.amountTraded ?? entry.volumeUsd ?? 0
+        );
+        const rawPnl = entry.pnl ?? entry.profit ?? entry.periodPnl ?? null;
+        const pnl = rawPnl !== null && Number.isFinite(Number(rawPnl)) ? Number(rawPnl) : null;
+
+        let cand = candidates.get(key);
+        if (!cand) {
+          cand = {
+            address: entry.address,
+            week: { pnl: null, volume: 0, rank: null },
+            month: { pnl: null, volume: 0, rank: null },
+            periodsHit: 0,
+          };
+          candidates.set(key, cand);
+        }
+
+        cand[period] = {
+          pnl,
+          volume: Number.isFinite(vol) ? vol : 0,
+          rank: idx + 1,
+        };
+        cand.periodsHit += 1;
+      });
+    }
+
+    const bestRank = (c: Candidate) =>
+      Math.min(c.week.rank ?? Number.POSITIVE_INFINITY, c.month.rank ?? Number.POSITIVE_INFINITY);
+
+    const ordered = Array.from(candidates.values()).sort((a, b) => {
+      if (b.periodsHit !== a.periodsHit) return b.periodsHit - a.periodsHit;
+      return bestRank(a) - bestRank(b);
+    });
+
+    log('WALLET', `📊 Leaderboard combinado: ${ordered.length} carteiras únicas para analisar.`);
+
+    const MAX_QUALIFIED = 15;
+    const MAX_PROFILE_FETCHES_PER_RUN = 60;
+    const MIN_MONTH_PNL = 3000;
+    const MIN_WEEK_PNL = 0;
+    const MIN_VOLUME = 50_000; // evita denominadores minúsculos que inflacionam ROI
+    const MIN_ROI_PERCENT = 1.5;
+    const MAX_ROI_PERCENT = 200;
+    const MAX_INACTIVE_HOURS = 168;
+
+    let fetchedCount = 0;
+
+    for (const cand of ordered) {
+      if (qualified.length >= MAX_QUALIFIED) break;
+      if (fetchedCount >= MAX_PROFILE_FETCHES_PER_RUN) {
+        log('INFO', `⏸️ Limite de ${MAX_PROFILE_FETCHES_PER_RUN} perfis consultados atingido neste ciclo.`);
+        break;
+      }
+
+      const key = normalizeAddr(cand.address);
+      if (seen.has(key)) continue;
+
+      // 2. Pré-filtro pelos dados do leaderboard ANTES de consultar o perfil
+      const monthPnl = cand.month.pnl ?? cand.week.pnl ?? 0;
+      const weekPnl = cand.week.pnl ?? 0;
+      const roiBaseVol = cand.month.volume > 0 ? cand.month.volume : cand.week.volume;
+      const roiBasePnl = cand.month.volume > 0 ? monthPnl : weekPnl;
+      const periodRoi = roiBaseVol > 0 ? (roiBasePnl / roiBaseVol) * 100 : 0;
+
+      const hasConsistentTrend =
+        monthPnl >= MIN_MONTH_PNL &&
+        (cand.week.pnl === null || weekPnl > MIN_WEEK_PNL);
+      const hasMinVolume = roiBaseVol >= MIN_VOLUME;
+      const hasHealthyRoi = periodRoi >= MIN_ROI_PERCENT && periodRoi <= MAX_ROI_PERCENT;
+
+      if (!hasConsistentTrend || !hasMinVolume || !hasHealthyRoi) {
+        log(
+          'INFO',
+          `❌ Rejeitada (pré-filtro) ${cand.address.slice(0, 10)}...: TrendOK=${hasConsistentTrend} (M:$${monthPnl.toFixed(0)}/S:$${weekPnl.toFixed(0)}), VolOK=${hasMinVolume} ($${roiBaseVol.toFixed(0)}), ROIOK=${hasHealthyRoi} (${periodRoi.toFixed(1)}%)`
+        );
+        continue;
+      }
+
+      // 3. Só consulta getWalletProfile para candidatas já aprovadas nos números
+      const profile: WalletProfile | null = await sdk.wallets.getWalletProfile(cand.address);
+      fetchedCount += 1;
+
+      const lastActiveMs = profile?.lastActiveAt ? new Date(profile.lastActiveAt).getTime() : 0;
+      const hoursSinceLastActive = lastActiveMs > 0 ? (Date.now() - lastActiveMs) / 3_600_000 : NaN;
+      const hasValidActivityTs =
+        Number.isFinite(hoursSinceLastActive) && hoursSinceLastActive >= 0 && hoursSinceLastActive < 100_000;
+      const isRecentlyActive = hasValidActivityTs ? hoursSinceLastActive <= MAX_INACTIVE_HOURS : true;
+
+      if (isRecentlyActive) {
+        seen.add(key);
+        qualified.push(cand.address);
+        log(
+          'WALLET',
+          `🐋 🔥 Baleia Consistente: ${cand.address.slice(0, 10)}... (hits=${cand.periodsHit} | Mês: $${monthPnl.toLocaleString()} | Sem: $${weekPnl.toLocaleString()} | ROI: ${periodRoi.toFixed(1)}% | Vol: $${roiBaseVol.toLocaleString()})`
+        );
+      } else {
+        log(
+          'INFO',
+          `❌ Rejeitada (inativa) ${cand.address.slice(0, 10)}...: inativa há ${hoursSinceLastActive.toFixed(0)}h`
+        );
+      }
+
+      await new Promise((r) => setTimeout(r, 250));
+    }
+
+    log('WALLET', `✅ Total de carteiras qualificadas: ${qualified.length} (perfis consultados: ${fetchedCount})`);
+    return qualified;
+  } catch (err) {
+    log('WARN', `Erro ao carregar Leaderboard de Elite: ${(err as Error).message}`);
+    return qualified;
+  }
+}
+
+async function whalesQualifiedWallets__(sdk: PolymarketSDK): Promise<string[]> {
   try {
     const qualified: string[] = [];
     const seen = new Set<string>();
@@ -1352,7 +1511,7 @@ async function initializeSmartMoney(sdk: PolymarketSDK) {
       maxSlippage: CONFIG.smartMoney.maxSlippage || 0.05,
       minTradeSize: CONFIG.smartMoney.minTradeSize || 10,
       delay: CONFIG.smartMoney.delay || 0,
-      isCanTrade: () =>  true, //canTrade(false),
+      isCanTrade: () => true, //canTrade(false),
       positions: () => realPositions,
       dryRun: isDryRun,
       minWhaleOrderValueUSD: CONFIG.smartMoney.minWhaleOrderValueUSD || 1000,
