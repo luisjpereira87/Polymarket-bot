@@ -1448,6 +1448,16 @@ function processTradeExecution(sdk: PolymarketSDK, trade: SmartMoneyTrade, resul
           `✅ [DRY_RUN] SELL: ${closedShares.toFixed(2)} shares | PnL: $${pnlFormatted} | Novo Caixa: $${financialState.availableCash.toFixed(2)}`
         );
         recordTrade(profit, strat);
+
+        const leaderAddress = existingPos.traderAddress;
+        if (
+          existingPos.strategy === 'SMART_MONEY' &&
+          leaderAddress &&
+          leaderAddress !== 'SYSTEM_AUTO_EXIT'
+        ) {
+          sdk.smartMoney.recordWalletTradeResult?.(leaderAddress, profit);
+        }
+
         void updateBalances(sdk);
       }
     }

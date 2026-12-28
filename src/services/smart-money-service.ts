@@ -683,6 +683,22 @@ interface CopyRecommendation {
   warnings: string[];
 }
 
+export interface WalletGuardState {
+  trades: number;
+  wins: number;
+  losses: number;
+  consecutiveLosses: number;
+  pnl: number;
+  blockedUntil: number;
+  lastClosedAt?: number;
+}
+
+export interface WalletGuardConfig {
+  maxConsecutiveLosses?: number; // ex.: 2
+  maxNegativePnlUsdc?: number;   // ex.: -15 (em USDC)
+  cooldownMs?: number;           // ex.: 24 * 60 * 60 * 1000
+}
+
 // ============================================================================
 // SmartMoneyService
 // ============================================================================
@@ -1352,27 +1368,86 @@ export class SmartMoneyService {
    * sub.stop();
    * ```
    */
-  async startAutoCopyTrading__(options: AutoCopyTradingOptions): Promise<AutoCopyTradingSubscription> {
+
+  private walletGuards = new Map<string, WalletGuardState>();
+
+  private walletGuardConfig: Required<WalletGuardConfig> = {
+    maxConsecutiveLosses: 2,
+    maxNegativePnlUsdc: -15,
+    cooldownMs: 24 * 60 * 60 * 1000,
+  };
+
+  public isWalletBlocked(traderAddress: string): boolean {
+    const key = traderAddress.toLowerCase();
+    const state = this.walletGuards.get(key);
+    if (!state) return false;
+    if (state.blockedUntil > Date.now()) return true;
+    if (state.blockedUntil > 0 && state.blockedUntil <= Date.now()) {
+      // Expira o cooldown e limpa contadores de sequência para dar nova chance
+      state.blockedUntil = 0;
+      state.consecutiveLosses = 0;
+    }
+    return false;
+  }
+
+  public recordWalletTradeResult(traderAddress: string, realizedPnlUsdc: number): void {
+    const key = traderAddress.toLowerCase();
+    const state = this.walletGuards.get(key) ?? {
+      trades: 0,
+      wins: 0,
+      losses: 0,
+      consecutiveLosses: 0,
+      pnl: 0,
+      blockedUntil: 0,
+    };
+
+    state.trades += 1;
+    state.pnl += realizedPnlUsdc;
+    state.lastClosedAt = Date.now();
+
+    if (realizedPnlUsdc >= 0) {
+      state.wins += 1;
+      state.consecutiveLosses = 0;
+    } else {
+      state.losses += 1;
+      state.consecutiveLosses += 1;
+    }
+
+    const hitLosses = state.consecutiveLosses >= this.walletGuardConfig.maxConsecutiveLosses;
+    const hitPnlFloor = state.pnl <= this.walletGuardConfig.maxNegativePnlUsdc;
+
+    if (hitLosses || hitPnlFloor) {
+      state.blockedUntil = Date.now() + this.walletGuardConfig.cooldownMs;
+      console.warn('[SmartMoneyService] ⛔ Circuit breaker ativado', {
+        trader: key.slice(0, 8),
+        consecutiveLosses: state.consecutiveLosses,
+        pnl: state.pnl.toFixed(2),
+        blockedUntil: new Date(state.blockedUntil).toISOString(),
+      });
+    }
+
+    this.walletGuards.set(key, state);
+  }
+
+  public getWalletGuardStats(): Record<string, WalletGuardState> {
+    return Object.fromEntries(this.walletGuards.entries());
+  }
+
+  async startAutoCopyTrading(options: AutoCopyTradingOptions): Promise<AutoCopyTradingSubscription> {
     const startTime = Date.now();
 
-    // Build target list
     let targetAddresses: string[] = [];
-
     if (options.targetAddresses?.length) {
       targetAddresses = options.targetAddresses.map(a => a.toLowerCase());
     }
-
     if (options.topN && options.topN > 0) {
       const smartMoneyList = await this.getSmartMoneyList(options.topN);
-      const topAddresses = smartMoneyList.map(w => w.address);
-      targetAddresses = [...new Set([...targetAddresses, ...topAddresses])];
+      targetAddresses = [...new Set([...targetAddresses, ...smartMoneyList.map(w => w.address.toLowerCase())])];
     }
-
     if (targetAddresses.length === 0) {
       throw new Error('No target addresses. Use targetAddresses or topN.');
     }
 
-    // Stats
     const stats: AutoCopyTradingStats = {
       startTime,
       tradesDetected: 0,
@@ -1382,118 +1457,154 @@ export class SmartMoneyService {
       totalUsdcSpent: 0,
     };
 
-    // Config
-    const sizeScale = options.sizeScale ?? 0.1;
-    const maxSizePerTrade = options.maxSizePerTrade ?? 50;
     const maxSlippage = options.maxSlippage ?? 0.03;
     const orderType = options.orderType ?? 'FOK';
-    const minTradeSize = options.minTradeSize ?? 10;
-    const sideFilter = options.sideFilter;
-    const delay = options.delay ?? 0;
     const dryRun = options.dryRun ?? false;
-    const isCanTrade = options.isCanTrade ?? false;
-    const getPositions = options.positions;
+    const minWhaleValue = options.minWhaleOrderValueUSD ?? 500;
+    const minAllowedPrice = (options as any).minAllowedPrice ?? 0.45;
+    const maxAllowedPrice = (options as any).maxAllowedPrice ?? 0.85;
+    const maxPriceDeviation = (options as any).maxPriceDeviation ?? 0.08;
 
-    // Subscribe
-    const subscription = this.subscribeSmartMoneyTrades(
-      async (trade: SmartMoneyTrade) => {
-        stats.tradesDetected++;
+    const subscription = this.realtimeService.subscribeAllActivity({
+      onTrade: async (activityTrade: ActivityTrade) => {
+        let posKey = '';
+        let shouldReleaseProcessingKey = false;
 
         try {
-          // Check target
-          if (!targetAddresses.includes(trade.traderAddress.toLowerCase())) {
-            return;
-          }
+          // --- PASSO A: Validar Endereço, Circuit Breaker e Dados Básicos ---
+          const rawAddress = activityTrade.trader?.address;
+          if (!rawAddress) return;
+          const traderAddress = rawAddress.toLowerCase();
 
-          if (options.isCanTrade && !options.isCanTrade() && trade.side === 'BUY') {
-            stats.tradesSkipped++;
-            console.warn(`[SmartMoneyService] ⚠️ Sinal ignorado: canTrade() retornou falso.`);
-            return;
-          }
+          if (!targetAddresses.includes(traderAddress)) return;
 
-          // Filters
-          const tradeValue = trade.size * trade.price;
-          if (tradeValue < minTradeSize) {
+          if (this.isWalletBlocked(traderAddress)) {
             stats.tradesSkipped++;
             return;
           }
 
-          if (sideFilter && trade.side !== sideFilter) {
+          const totalOrderValueUSD = activityTrade.size * activityTrade.price;
+          if (totalOrderValueUSD < minWhaleValue) {
             stats.tradesSkipped++;
             return;
           }
 
-          // 🛑 Filtro Anti-Duplicação: Verifica se já existe uma posição aberta para este ativo
-          if (trade.side === 'BUY') {
-            const marketSlug = trade.marketSlug || (trade as any).market;
-            const outcomeSuffix = trade.outcome ? `-${trade.outcome}` : '';
-            const posKey = `${marketSlug}${outcomeSuffix}`;
-
-            const currentPositions = getPositions();
-            if (currentPositions && currentPositions.has(posKey)) {
-              stats.tradesSkipped++;
-              console.log(`[SmartMoneyService] ⚠️ Sinal ignorado (Anti-Duplicação): Já tens posição em ${posKey}`);
-              return;
-            }
-          }
-
-          // 1. Calcular o tamanho proporcional com base no sizeScale
-          let copySize = trade.size * sizeScale;
-          let copyValue = copySize * trade.price;
-
-          // 2. Aplicar estritamente o teto máximo por trade
-          if (copyValue > maxSizePerTrade) {
-            copyValue = maxSizePerTrade;
-            copySize = copyValue / trade.price;
-          }
-
-          // 3. Validar mínimos e filtros de tamanho
-          const MIN_ORDER_SIZE = 1;
-          if (copyValue < MIN_ORDER_SIZE || copyValue < minTradeSize) {
+          if (options.sideFilter && activityTrade.side !== options.sideFilter) {
             stats.tradesSkipped++;
             return;
           }
 
-          // Delay
-          if (delay > 0) {
-            await new Promise(resolve => setTimeout(resolve, delay));
+          if (options.isCanTrade && !options.isCanTrade() && activityTrade.side === 'BUY') {
+            stats.tradesSkipped++;
+            return;
           }
 
-          // Token
-          const tokenId = trade.tokenId;
+          // --- PASSO B: Extrair Token ID ---
+          const tokenId = activityTrade.tokenId || (activityTrade as any).asset;
           if (!tokenId) {
             stats.tradesSkipped++;
             return;
           }
 
-          const usdcAmount = copyValue;
+          const usdcAmount = options.amount() || 1.0;
 
-          // Price with slippage
-          const slippagePrice = trade.side === 'BUY'
-            ? trade.price * (1 + maxSlippage)
-            : trade.price * (1 - maxSlippage);
+          // --- PASSO C: Filtro Anti-Duplicação com Segurança Atómica ---
+          if (activityTrade.side === 'BUY' && options.positions) {
+            const rawSlug = activityTrade.marketSlug || (activityTrade as any).market || '';
+            const rawOutcome = activityTrade.outcome || '';
+            const marketSlug = rawSlug.trim().toLowerCase();
+            const outcomeSuffix = rawOutcome ? `-${rawOutcome.trim().toLowerCase()}` : '';
+            posKey = `${marketSlug}${outcomeSuffix}`;
 
-          //const usdcAmount = copyValue; // Already calculated above
+            const currentPositions = options.positions();
+            if (currentPositions.has(posKey) || this.processingKeys.has(posKey)) {
+              stats.tradesSkipped++;
+              return;
+            }
 
-          // Execute
+            this.processingKeys.add(posKey);
+            shouldReleaseProcessingKey = true;
+          }
+
+          // --- PASSO D: Validação de Orderbook (Preço, Profundidade e Desvio ao Líder) ---
+          let executionPrice = activityTrade.price;
+
+          if (activityTrade.side === 'BUY') {
+            const bookValidation = await this.orderbookService.validateOrderBookSlippage(
+              tokenId,
+              usdcAmount,
+              maxAllowedPrice,
+              minAllowedPrice,
+            );
+
+            if (!bookValidation || !bookValidation.isValid) {
+              stats.tradesSkipped++;
+              console.log(`[SmartMoneyService] 🚫 Sinal descartado (${activityTrade.marketSlug}): ${bookValidation?.reason || 'Orderbook inválido'}`);
+              return;
+            }
+
+            if (bookValidation.averageExecutionPrice && bookValidation.averageExecutionPrice > 0) {
+              executionPrice = bookValidation.averageExecutionPrice;
+            } else {
+              stats.tradesSkipped++;
+              console.log(`[SmartMoneyService] 🚫 Preço médio de execução no livro é inválido.`);
+              return;
+            }
+
+            const deviation = executionPrice - activityTrade.price;
+            if (deviation > maxPriceDeviation) {
+              stats.tradesSkipped++;
+              console.log(
+                `[SmartMoneyService] 🚫 Desvio excessivo face ao líder (${activityTrade.marketSlug}): leader=${activityTrade.price.toFixed(3)} exec=${executionPrice.toFixed(3)} (+${deviation.toFixed(3)})`
+              );
+              return;
+            }
+          }
+
+          // --- PASSO E: Execução (Delay antes de ler o livro não acontece aqui) ---
+          if (options.delay && options.delay > 0) {
+            await new Promise(resolve => setTimeout(resolve, options.delay));
+          }
+
+          const copySize = usdcAmount / executionPrice;
+          stats.tradesDetected++;
+
           let result: OrderResult;
-
-          trade.isSmartMoney = true;
+          const smartMoneyTrade: SmartMoneyTrade = {
+            traderAddress,
+            traderName: activityTrade.trader?.name,
+            conditionId: activityTrade.conditionId,
+            marketSlug: activityTrade.marketSlug,
+            side: activityTrade.side,
+            size: copySize,
+            price: executionPrice,
+            tokenId,
+            outcome: activityTrade.outcome,
+            txHash: activityTrade.transactionHash,
+            timestamp: activityTrade.timestamp,
+            isSmartMoney: true,
+            smartMoneyInfo: this.smartMoneyCache.get(traderAddress),
+            endDate: activityTrade.endDate,
+            strategy: 'SMART_MONEY',
+          };
 
           if (dryRun) {
             result = { success: true, orderId: `dry_run_${Date.now()}` };
             console.log('[DRY RUN]', {
-              trader: trade.traderAddress.slice(0, 10),
-              side: trade.side,
-              market: trade.marketSlug,
+              trader: traderAddress.slice(0, 8),
+              side: activityTrade.side,
+              market: activityTrade.marketSlug,
+              leaderPrice: activityTrade.price.toFixed(4),
+              execPrice: executionPrice.toFixed(4),
               copy: { size: copySize.toFixed(2), usdc: usdcAmount.toFixed(2) },
             });
           } else {
+            const maxSlippagePrice = executionPrice * (1 + maxSlippage);
             result = await this.tradingService.createMarketOrder({
               tokenId,
-              side: trade.side,
+              side: activityTrade.side,
               amount: usdcAmount,
-              price: slippagePrice,
+              price: maxSlippagePrice,
               orderType,
             });
           }
@@ -1505,17 +1616,23 @@ export class SmartMoneyService {
             stats.tradesFailed++;
           }
 
-          options.onTrade?.(trade, result);
+          options.onTrade?.(smartMoneyTrade, result);
         } catch (error) {
           stats.tradesFailed++;
           options.onError?.(error instanceof Error ? error : new Error(String(error)));
+        } finally {
+          if (posKey && shouldReleaseProcessingKey) {
+            this.processingKeys.delete(posKey);
+          }
         }
       },
-      { filterAddresses: targetAddresses, minSize: minTradeSize }
-    );
+      onError: (error) => {
+        console.error('[SmartMoneyService] Subscription error:', error);
+      },
+    }, targetAddresses);
 
     return {
-      id: subscription.id,
+      id: `smart_money_${Date.now()}`,
       targetAddresses,
       startTime,
       isActive: true,
@@ -1525,7 +1642,7 @@ export class SmartMoneyService {
     };
   }
 
-  async startAutoCopyTrading(options: AutoCopyTradingOptions): Promise<AutoCopyTradingSubscription> {
+  async startAutoCopyTrading__(options: AutoCopyTradingOptions): Promise<AutoCopyTradingSubscription> {
     const startTime = Date.now();
 
     // 1. Resolver a lista de endereços alvo
