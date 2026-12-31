@@ -1525,7 +1525,15 @@ async function initializeSmartMoney(sdk: PolymarketSDK) {
       positions: () => realPositions,
       dryRun: isDryRun,
       minWhaleOrderValueUSD: CONFIG.smartMoney.minWhaleOrderValueUSD || 1000,
-      amount: () => calculateDynamicTradeAmount(state.usdcBalance, state.consecutiveLosses, CONFIG.smartMoney),
+      amount: () => 1,
+      /*amount: () =>
+        calculateDynamicTradeAmount(
+          CONFIG.dryRun
+            ? (financialState.availableCash ?? state.usdcBalance)
+            : (liveFreeBalance || state.usdcEBalance || state.usdcBalance),
+          state.consecutiveLosses,
+          CONFIG.smartMoney
+        )*/
       onTrade: async (trade, result) => {
         try {
           /** 
@@ -2632,9 +2640,9 @@ function calculateDynamicTradeAmount(
   availableBalance: number,
   consecutiveLosses: number,
   options: {
-    capitalPercentage?: number; // Ex: 0.05 para 5% do capital
-    minTradeSize?: number;      // Ex: 5 USDC (piso operacional)
-    maxTradeSize?: number;      // Ex: 50 USDC (teto máximo)
+    capitalPercentage?: number;
+    minTradeSize?: number;
+    maxTradeSize?: number;
   } = {}
 ): number {
   if (!availableBalance || availableBalance <= 0) {
@@ -2642,27 +2650,21 @@ function calculateDynamicTradeAmount(
   }
 
   const percentage = options.capitalPercentage ?? 0.05;
-  const minSize = options.minTradeSize ?? 5;
-  const maxSize = options.maxTradeSize ?? 50;
+  const minSize = Math.max(0, options.minTradeSize ?? 1);
+  const maxSize = Math.max(minSize, options.maxTradeSize ?? 50);
   const losses = Math.max(0, consecutiveLosses);
 
-  // 1. Base proporcional ao saldo disponível
   let calculatedAmount = availableBalance * percentage;
 
-  // 2. Redução gradual antes da 3.ª perda (1.0x -> 0.7x -> 0.45x)
   if (losses === 1) {
     calculatedAmount *= 0.7;
   } else if (losses >= 2) {
     calculatedAmount *= 0.45;
   }
 
-  // 3. Clamp entre piso e teto
-  calculatedAmount = Math.max(minSize, Math.min(calculatedAmount, maxSize));
-
-  // 4. Nunca exceder o saldo real disponível
-  if (calculatedAmount > availableBalance) {
-    calculatedAmount = availableBalance;
-  }
+  const effectiveMin = Math.min(minSize, availableBalance);
+  calculatedAmount = Math.max(effectiveMin, calculatedAmount);
+  calculatedAmount = Math.min(calculatedAmount, maxSize, availableBalance);
 
   return Math.round(calculatedAmount * 100) / 100;
 }

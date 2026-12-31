@@ -1433,6 +1433,28 @@ export class SmartMoneyService {
     return Object.fromEntries(this.walletGuards.entries());
   }
 
+  private processingEvents = new Set<string>();
+
+  private getEventKey(trade: ActivityTrade): string {
+    const cond = String((trade as any).conditionId || '').trim().toLowerCase();
+    if (cond) return `cond:${cond}`;
+
+    const slug = String(trade.marketSlug || (trade as any).market || '').trim().toLowerCase();
+    return slug ? `slug:${slug}` : '';
+  }
+
+  private hasOpenEvent(positionsMap: Map<string, any>, eventKey: string, marketSlug: string): boolean {
+    for (const [key, pos] of positionsMap.entries()) {
+      const posCond = String(pos?.conditionId || '').trim().toLowerCase();
+      const posSlug = String(pos?.marketSlug || pos?.slug || '').trim().toLowerCase();
+      const keyLower = String(key || '').trim().toLowerCase();
+
+      if (eventKey.startsWith('cond:') && posCond && `cond:${posCond}` === eventKey) return true;
+      if (marketSlug && (posSlug === marketSlug || keyLower.startsWith(`${marketSlug}-`))) return true;
+    }
+    return false;
+  }
+
   async startAutoCopyTrading(options: AutoCopyTradingOptions): Promise<AutoCopyTradingSubscription> {
     const startTime = Date.now();
 
@@ -1467,8 +1489,8 @@ export class SmartMoneyService {
 
     const subscription = this.realtimeService.subscribeAllActivity({
       onTrade: async (activityTrade: ActivityTrade) => {
-        let posKey = '';
-        let shouldReleaseProcessingKey = false;
+        let eventKey = '';
+        let shouldReleaseEventKey = false;
 
         try {
           // --- PASSO A: Validar Endereço, Circuit Breaker e Dados Básicos ---
@@ -1508,22 +1530,26 @@ export class SmartMoneyService {
 
           const usdcAmount = options.amount() || 1.0;
 
-          // --- PASSO C: Filtro Anti-Duplicação com Segurança Atómica ---
+          // --- PASSO C: Filtro Anti-Duplicação por Evento ---
           if (activityTrade.side === 'BUY' && options.positions) {
-            const rawSlug = activityTrade.marketSlug || (activityTrade as any).market || '';
-            const rawOutcome = activityTrade.outcome || '';
-            const marketSlug = rawSlug.trim().toLowerCase();
-            const outcomeSuffix = rawOutcome ? `-${rawOutcome.trim().toLowerCase()}` : '';
-            posKey = `${marketSlug}${outcomeSuffix}`;
+            const marketSlug = String(activityTrade.marketSlug || (activityTrade as any).market || '')
+              .trim()
+              .toLowerCase();
+            eventKey = this.getEventKey(activityTrade);
 
-            const currentPositions = options.positions();
-            if (currentPositions.has(posKey) || this.processingKeys.has(posKey)) {
-              stats.tradesSkipped++;
-              return;
+            if (eventKey) {
+              const currentPositions = options.positions();
+              if (
+                this.processingEvents.has(eventKey) ||
+                this.hasOpenEvent(currentPositions, eventKey, marketSlug)
+              ) {
+                stats.tradesSkipped++;
+                return;
+              }
+
+              this.processingEvents.add(eventKey);
+              shouldReleaseEventKey = true;
             }
-
-            this.processingKeys.add(posKey);
-            shouldReleaseProcessingKey = true;
           }
 
           // --- PASSO D: Validação de Orderbook (Preço, Profundidade e Desvio ao Líder) ---
@@ -1621,8 +1647,8 @@ export class SmartMoneyService {
           stats.tradesFailed++;
           options.onError?.(error instanceof Error ? error : new Error(String(error)));
         } finally {
-          if (posKey && shouldReleaseProcessingKey) {
-            this.processingKeys.delete(posKey);
+          if (eventKey && shouldReleaseEventKey) {
+            this.processingEvents.delete(eventKey);
           }
         }
       },
